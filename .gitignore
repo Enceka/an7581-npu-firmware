@@ -1,0 +1,5 @@
+/build/
+/.toolchain/
+/npu_rv32.bin
+/npu_data.bin
+__pycache__/

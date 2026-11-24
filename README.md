@@ -1,0 +1,51 @@
+# AN7581 NPU 固件构建实验环境
+
+目标是用 C 和 RISC-V 汇编编写自己的 NPU 程序，生成可检查的目标文件、静态库、ELF、链接映射和反汇编；逐步补齐 AN7581 的启动与 host 协议，最终形成经实机验证的固件构建方案。
+
+当前实现第一阶段的离线构建环境。`build/lab.elf` 是地址布局实验产物，尚不能当作原厂 `npu_rv32.bin` 替换文件。它不提供 Wi-Fi offload，也未实现原厂 mailbox、cache、时钟、复位、多核释放或 host 握手。
+
+## 构建
+
+本机为 Debian trixie amd64。工具链固定为 Debian GCC `14.2.0+19` 和 binutils `2.44-3+7+b1`，下载包通过固定 SHA-256 检查，只解包到本项目 `.toolchain/`，无需修改系统安装。依赖系统已有 `make`、Python 3、APT、dpkg 和 GCC 所需动态库。如果软件源不再保留这些版本，bootstrap 将失败，需要显式更新版本及校验值。
+
+```sh
+cd /home/hema/Workspace/npu/an7581-npu-firmware
+make bootstrap
+make -j2
+make check
+make inspect
+make encoding-experiment
+```
+
+`make check` 读取项目根目录下的原厂 `npu_rv32.bin` 和 `npu_data.bin` 并核对哈希。将这两个文件放到项目根目录即可；它们被 Git 忽略，不会提交到仓库。也可显式指定文件名：
+
+```sh
+make check FW=npu_rv32.bin DATA=npu_data.bin
+```
+
+默认不把固件原件或工具链二进制放进 Git。可通过 `TOOLCHAIN=/absolute/path/usr` 或 `CROSS=/absolute/path/riscv64-unknown-elf-` 指定其它 GNU 工具链；此时版本和行为由使用者验证。更换工具链或编译选项后先 `make clean`。构建配置显式设置 `rv32imc_zicsr_zifencei`、`ilp32`，关闭 relaxation 和 small-data 假设，以免在运行约定未定前隐式依赖原厂 gp。交叉编译器名称中的 riscv64 不限制本项目生成 RV32 代码。
+
+## 产物与入口
+
+| 文件 | 用途 |
+|---|---|
+| `src/payload.c` | 用户 C 代码入口 `npu_main()`，计算结果存入实验全局变量 |
+| `src/instructions.S` | 汇编函数；以 `.insn` 重现标准 ADD 编码，并给出普通整数指令组合 |
+| `src/start.S` | 实验入口：屏蔽中断，仅 hart0 设栈/清 BSS/运行，其余 hart 自旋；trap 保存原因到 t0/t1/t2 后停留 |
+| `link/lab.ld` | 带明确假设的实验链接布局；不允许初始化 `.data`，避免假装存在尚未实现的数据装载流程 |
+| `build/libnpu-payload.a` | 无启动入口的函数库，可供未来目标固件集成 |
+| `build/lab.elf`、`.map`、`.dis`、`.attributes` | 离线检查的实验镜像、地址表、反汇编、ELF/ISA 属性 |
+| `build/firmware-evidence.json` | 原厂哈希、跳表、地址假设和数据表字节证据 |
+| `experiments/custom_encoding.S` | 独立的 custom opcode 编码示例，只通过显式目标编译，不链接到 lab ELF |
+
+`make check` 检查 ELF32/小端/RISC-V、入口地址、未解析符号、ISA 属性、标准 ADD 的 `.insn` 编码和 custom-0 的机器码；custom-0 样本只在 `experiments/` 单独生成，不会链接进默认 ELF。不等于已在 NPU 上运行。链接器另外检查代码、数据和实验栈边界。工具链版本和配置被固定，但不承诺不同工作路径下含调试信息的 ELF 字节完全一致。
+
+## “自定义指令集编程”的实现边界
+
+可以直接编写标准 RV32 整数/乘除/压缩指令程序；对于已知编码和语义的厂商指令，可以用 GNU assembler 的 `.insn` 编码并封装成汇编函数或 C intrinsic。现阶段没有经过验证的 AN7581 厂商扩展指令表，不能凭空给 custom opcode 指定硬件功能。
+
+`make encoding-experiment` 生成 custom-0 编码示例的目标文件。这个编码的 AN7581 语义未知，可能触发非法指令；它只用于验证汇编流程，不能据此认为芯片实现该操作。现有芯片是否支持额外指令取决于硬件；修改固件可以实现软件函数或异常模拟，但不会自动改变硬件解码器。
+
+编译选项依据 [GCC RISC-V options](https://gcc.gnu.org/onlinedocs/gcc/RISC-V-Options.html)，编码格式依据 [GNU assembler RISC-V formats](https://sourceware.org/binutils/docs/as/RISC_002dV_002dFormats.html)。这些资料说明工具链用法，不是 AN7581 能力证明。
+
+具体阶段和验收条件见 [PLAN.md](PLAN.md)，固件依据和未决问题见 [docs/firmware-contract.md](docs/firmware-contract.md)。
