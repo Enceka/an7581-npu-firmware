@@ -1,6 +1,6 @@
 # 固件依据与链接假设
 
-样本：HG5585F-CT-70D51E-4E86570D51E1AD66C-K6.6.23。核对文件为 `npu_rv32.bin` 和 `npu_data.bin`；固定哈希在 `tools/evidence.py`。本环境不依赖其他研究者的脚本或反汇编文本。
+样本：HG5585F-CT-70D51E-4E86570D51E1AD66C-K6.6.23。核对文件为 `npu_rv32.bin` 和 `npu_data.bin`；固定哈希在 `tools/evidence.py`。完整行为分析见 [npu-firmware-behavior.md](npu-firmware-behavior.md)。本环境不依赖其他研究者的脚本或反汇编文本。
 
 ## 地址基准
 

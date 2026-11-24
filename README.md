@@ -2,7 +2,7 @@
 
 目标是用 C 和 RISC-V 汇编编写自己的 NPU 程序，生成可检查的目标文件、静态库、ELF、链接映射和反汇编；逐步补齐 AN7581 的启动与 host 协议，最终形成经实机验证的固件构建方案。
 
-当前实现第一阶段的离线构建环境。`build/lab.elf` 是地址布局实验产物，尚不能当作原厂 `npu_rv32.bin` 替换文件。它不提供 Wi-Fi offload，也未实现原厂 mailbox、cache、时钟、复位、多核释放或 host 握手。
+构建工具链准备阶段已完成。当前 `build/lab.elf` 是地址布局实验产物，不能当作原厂 `npu_rv32.bin` 替换文件。它不提供 Wi-Fi offload，也未实现原厂 mailbox、cache、时钟、复位、多核释放或 host 握手。工作路线先重建并验证原厂功能，再扩展自定义功能，见 [PLAN.md](PLAN.md)。
 
 ## 构建
 
@@ -48,4 +48,4 @@ make check FW=npu_rv32.bin DATA=npu_data.bin
 
 编译选项依据 [GCC RISC-V options](https://gcc.gnu.org/onlinedocs/gcc/RISC-V-Options.html)，编码格式依据 [GNU assembler RISC-V formats](https://sourceware.org/binutils/docs/as/RISC_002dV_002dFormats.html)。这些资料说明工具链用法，不是 AN7581 能力证明。
 
-具体阶段和验收条件见 [PLAN.md](PLAN.md)，固件依据和未决问题见 [docs/firmware-contract.md](docs/firmware-contract.md)。
+具体阶段和验收条件见 [PLAN.md](PLAN.md)，完整静态分析见 [docs/npu-firmware-behavior.md](docs/npu-firmware-behavior.md)，链接地址假设见 [docs/firmware-contract.md](docs/firmware-contract.md)。
