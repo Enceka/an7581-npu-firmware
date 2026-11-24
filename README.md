@@ -2,7 +2,7 @@
 
 目标是用 C 和 RISC-V 汇编编写自己的 NPU 程序，生成可检查的目标文件、静态库、ELF、链接映射和反汇编；逐步补齐 AN7581 的启动与 host 协议，最终形成经实机验证的固件构建方案。
 
-构建工具链准备阶段已完成。当前 `build/lab.elf` 是地址布局实验产物，不能当作原厂 `npu_rv32.bin` 替换文件。它不提供 Wi-Fi offload，也未实现原厂 mailbox、cache、时钟、复位、多核释放或 host 握手。工作路线先重建并验证原厂功能，再扩展自定义功能，见 [PLAN.md](PLAN.md)。
+构建工具链准备阶段已完成。当前 `build/lab.elf` 是原厂行为重建的第一版基线：包含 8-hart 启动/停车、BSS 初始化、trap/PLIC、UART、内部 mailbox 初始化/通知字段、有限的 Wi-Fi 配置消息解码和通用 handler 表框架。它尚未恢复原厂 Wi-Fi datapath 和 host transport，不能当作原厂功能完整替代品或 `npu_rv32.bin` 刷写镜像。实现和缺口见 [docs/stock-baseline-status.md](docs/stock-baseline-status.md)；路线先重建并验证原厂功能，再扩展自定义功能，见 [PLAN.md](PLAN.md)。
 
 ## 构建
 
@@ -29,10 +29,11 @@ make check FW=npu_rv32.bin DATA=npu_data.bin
 
 | 文件 | 用途 |
 |---|---|
-| `src/payload.c` | 用户 C 代码入口 `npu_main()`，计算结果存入实验全局变量 |
+| `src/payload.c` | payload C 入口 |
+| `src/platform.c`、`src/uart.c`、`src/mailbox.c` | 原厂行为基线的 SoC、中断、UART、mailbox 和已还原 Wi-Fi 配置消息 |
 | `src/instructions.S` | 汇编函数；以 `.insn` 重现标准 ADD 编码，并给出普通整数指令组合 |
-| `src/start.S` | 实验入口：屏蔽中断，仅 hart0 设栈/清 BSS/运行，其余 hart 自旋；trap 保存原因到 t0/t1/t2 后停留 |
-| `link/lab.ld` | 带明确假设的实验链接布局；不允许初始化 `.data`，避免假装存在尚未实现的数据装载流程 |
+| `src/start.S` | 8-hart 实验启动、BSS 初始化、共享 release 和完整 GPR trap frame |
+| `link/lab.ld` | 假设型链接布局，按原厂观察给每个 hart 预留 16 KiB 栈；不允许初始化 `.data` |
 | `build/libnpu-payload.a` | 无启动入口的函数库，可供未来目标固件集成 |
 | `build/lab.elf`、`.map`、`.dis`、`.attributes` | 离线检查的实验镜像、地址表、反汇编、ELF/ISA 属性 |
 | `build/firmware-evidence.json` | 原厂哈希、跳表、地址假设和数据表字节证据 |

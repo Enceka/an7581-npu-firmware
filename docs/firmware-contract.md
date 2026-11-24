@@ -24,7 +24,7 @@ code_base = 0x84000000    => gp = 0x3e901328
 
 观察到的基础整数/M/C、CSR 与 fence 足以选择实验编译目标 `rv32imc_zicsr_zifencei`、`ilp32`。这是构建子集，不是完整芯片 ISA 结论。默认程序不使用 A/F/D/V 或未经确认的 custom 编码；异常实验中的 `mtval` 读取仍需实机验证。
 
-`src/start.S` 假设裸机 M-mode、hart0 入口，并只用于离线实验；原厂可能存在重映射后的 core ID、多阶段初始化或 host 握手依赖。目前不复制 mailbox MMIO 常量，避免将尚未闭合的协议写成可用设备 API。
+`src/start.S` 当前实现按原厂静态观察建立的 M-mode 8-hart 启动基线；`0x84000000` 代码基址、hart reset PC、PLIC context stride 和 MMIO 行为仍未上板验证。请把它当作待测实现，不要直接刷入设备。
 
 ## Host loader 观察的限制
 

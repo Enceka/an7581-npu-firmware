@@ -11,6 +11,8 @@
 
 ## 阶段 1：重建原厂功能（当前目标）
 
+当前已有可编译的部分基线：8-hart 启动/栈、trap/PLIC、UART、内部 mailbox 寄存器路径和三个可确认的 Wi-Fi 配置消息。handler 表和 host transport 仍未闭合，因此阶段一尚未验收。
+
 - **闭合加载契约**：追踪 `copy_file_to_ram`、`boot_npu_all_cores`、`set_npu_needed_info` 等实现，确认 payload/data 实际目的地址、代码基址、host/NPU alias、SRAM/DRAM 边界和 reset PC。
 - **重建启动运行时**：按证据复现 hart 分流、gp、BSS、各 hart 栈、trap/PLIC、UART、时钟/reset 和初始化门控；未确认的部分先保留为显式配置或禁用路径。
 - **重建数据与 mailbox**：还原 `npu_data.bin` 字段、内部 mailbox 槽位、host transport、消息/应答格式、同步和错误语义。

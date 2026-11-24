@@ -16,6 +16,12 @@ if struct.unpack_from('<I', elf, 24)[0] != 0x84000000:
 undefined = subprocess.check_output([args.prefix + 'nm', '-u', 'build/lab.elf'], text=True)
 if undefined.strip():
     raise SystemExit('Unresolved symbols: ' + undefined)
+symbols = subprocess.check_output([args.prefix + 'nm', '-g', '--defined-only', 'build/lab.elf'], text=True)
+for required in ('_start', 'npu_trap_entry', 'npu_stock_boot_init', 'npu_stock_hart_init',
+                 'npu_mailbox_init', 'npu_notify_host', 'npu_mbox_dispatch_shared',
+                 'npu_wifi_apply_message'):
+    if required not in symbols:
+        raise SystemExit('Missing stock baseline symbol: ' + required)
 subprocess.run([args.prefix + 'objcopy', '-O', 'binary', '--only-section=.text.npu_add_encoded',
                 'build/instructions.o', 'build/encoded-add.bin'], check=True)
 encoded = Path('build/encoded-add.bin').read_bytes()
@@ -29,5 +35,5 @@ if struct.unpack_from('<I', custom)[0] != 0x00b5050b:
 attributes = subprocess.check_output([args.prefix + 'readelf', '-A', 'build/lab.elf'], text=True)
 if 'rv32i' not in attributes or 'zicsr' not in attributes or 'zifencei' not in attributes:
     raise SystemExit('Unexpected ISA attributes')
-print('PASS: ELF32/RISC-V, entry, unresolved symbols, ISA attributes, standard/custom .insn encodings')
+print('PASS: ELF32/RISC-V, stock baseline symbols, entry, ISA attributes, standard/custom .insn encodings')
 print('Hardware execution and AN7581 boot compatibility have not been tested.')
