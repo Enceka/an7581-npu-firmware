@@ -37,6 +37,7 @@ struct npu_wifi_rx_route {
     uint8_t tid;
     uint8_t aggregation;
     bool release_pending;
+    uint8_t counted_stages;
 };
 
 enum npu_wifi_rx_result npu_wifi_rx_take_single(uint32_t selector,

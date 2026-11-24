@@ -870,14 +870,31 @@ class FirmwarePair:
             rebuilt.word(TDMA_DONE, old_id | 0x10000)
             assert rebuilt.call(complete) == 2 and logs[1][-2:] == [(TDMA_DONE, 4, 0x40000000)] * 2
 
+    def wifi_rx_count_reader(self, stock, rebuilt, selector):
+        slot = (GLOBAL + (0x2AA0 if selector else 0x2A8C), self.symbols['wifi_stats_base'] + selector * 4)
+        traces = (stock, rebuilt)
+        bases = tuple(struct.unpack('<I', trace.cpu.mem_read(address, 4))[0] for trace, address in zip(traces, slot))
+        assert bases[0] == bases[1] != 0
+        for trace in traces:
+            trace.cpu.mem_write(GLOBAL + 0x37C9, b'\x04')
+
+        def compare(expected):
+            for trace, base in zip(traces, bases):
+                counters = tuple(struct.unpack('<I', trace.cpu.mem_read(base + offset, 4))[0]
+                                 for offset in (52, 76, 84))
+                assert counters == expected, (trace.stock, selector, counters, expected)
+
+        return compare
+
     def wifi_rx_route(self, selector, behavior, header_groups=0):
-        fast = behavior not in ('normal_host', 'normal_no_wcid', 'normal_nondat', 'ba_pending')
+        fast = not behavior.startswith('normal_') and behavior != 'ba_pending'
         limited = behavior == 'limited'
         disabled = behavior in ('disabled', 'host_full', 'release_retry')
         forced = behavior in ('forced', 'limited')
         stock, rebuilt, bases = self.wifi_rx_rings(2, (1, 0), (768, 768), True,
                                                   revision=0xF if disabled else 0x10, strap=int(disabled))
         ring_base = self.wifi_rx_tdma_prepare(stock, rebuilt)
+        compare_counts = self.wifi_rx_count_reader(stock, rebuilt, selector)
         old_id = 0 if selector else 768
         length = 256
         source = COMMAND | ((HOST_RX_SOURCE + old_id * 2048) & 0x3FFFFFFF)
@@ -916,13 +933,14 @@ class FirmwarePair:
         stock.word(GLOBAL + 0x3630, 21)
         stock.word(GLOBAL + 0x2E94, 29)
         stock.cpu.mem_write(GLOBAL + 0x35C9, b'\x00')
-        rxd1 = 0 if behavior == 'untranslated' else 1 << 14
+        rxd1 = 0 if behavior.removeprefix('normal_') == 'untranslated' else 1 << 14
         rxd1 |= sum(1 << bit for index, bit in enumerate((11, 12, 13, 15)) if header_groups & 1 << index)
         wcid = 0 if behavior == 'normal_no_wcid' else (151 if selector else 150)
         tid = 4 if not fast else 0
         rxd1 |= wcid
         errors = {'rxd_error_25': 1 << 25, 'rxd_error_28': 1 << 28, 'rxd_error_29': 1 << 29}
-        rxd2 = (tid << 16) | errors.get(behavior, 0)
+        error = errors.get(behavior.removeprefix('normal_'), 0)
+        rxd2 = (tid << 16) | error
         logs = ([], [])
 
         def record_write(cpu, access, address, size, value, log):
@@ -958,6 +976,7 @@ class FirmwarePair:
             rebuilt.cpu.mem_write(ba + 0x18, b'\x04')
             assert rebuilt.call(route, selector, FIXTURE, route_state) == 5
             assert struct.unpack('<H5B', rebuilt.cpu.mem_read(route_state, 7)) == expected
+            compare_counts((0, 0, 1))
             assert not logs[1]
             assert rebuilt.call(release, old_id) == 0
             return
@@ -970,6 +989,9 @@ class FirmwarePair:
             rebuilt.cpu.mem_write(work_slot + 10, b'\x00')
         dropped = behavior in ('host_full', 'release_retry', 'tdma_full', 'normal_no_wcid')
         assert rebuilt.call(route, selector, FIXTURE, route_state) == (2 if dropped else 1)
+        hardware = behavior in ('tdma', 'tdma_full', 'force_last_zero', 'other_policy') or behavior == 'forced' and selector == 1
+        parsed = not fast and not error and behavior != 'normal_nondat'
+        compare_counts((0, int(bool(error)), int(parsed) + int(hardware)))
         assert logs[0] == logs[1], (selector, behavior, header_groups, logs)
         assert rebuilt.call(release, old_id) == 0xFFFFFFFF
         if behavior in ('tdma', 'force_last_zero', 'other_policy') or behavior == 'forced' and selector == 1:
@@ -977,12 +999,14 @@ class FirmwarePair:
         elif not dropped:
             assert rebuilt.cpu.mem_read(work_slot + 10, 3) == bytes([3, 0, limited])
 
-    def wifi_rx_ba(self, selector, initial, steps, bridge=False, station_id=None):
+    def wifi_rx_ba(self, selector, initial, steps, bridge=False, station_id=None, expected_counts=None):
         stock, rebuilt, bases = self.wifi_rx_rings(2, (1, 0), (768, 768), True,
                                                   revision=0x10 if bridge else 0xF, strap=int(not bridge))
         if bridge:
             tdma_ring = self.wifi_rx_tdma_prepare(stock, rebuilt) + selector * TDMA_RINGS_BYTES // 2
             tdma_csr = TDMA + selector * 16
+        if expected_counts is not None:
+            compare_counts = self.wifi_rx_count_reader(stock, rebuilt, selector)
         ba_nodes = 0x52980000
         for offset, value in ((0x3630, 21), (0x3648, 22), (0x363C, 24), (0x35C4, 25), (0x2E94, 29)):
             stock.word(GLOBAL + offset, value)
@@ -1146,6 +1170,11 @@ class FirmwarePair:
                     assert rebuilt.cpu.mem_read(descriptor + 6, 2) == struct.pack('<H', 0x4000 | 1660)
                     assert rebuilt.call(service, selector) == 0xFFFFFFFE
                     rebuilt.blocked_semaphores.remove(21)
+                    if expected_counts is not None:
+                        rebuilt.blocked_semaphores.add(28)
+                        for _ in range(2):
+                            assert rebuilt.call(service, selector) == 0xFFFFFFFE
+                        rebuilt.blocked_semaphores.remove(28)
                     compare(('retry', step))
                 stock.call(CODE + (0x7D40 if selector else 0x7A56), step_limit=200000)
                 assert rebuilt.call(service, selector, step_limit=200000) == 1
@@ -1186,6 +1215,9 @@ class FirmwarePair:
                 assert rebuilt.call(self.symbols['npu_wifi_rx_ba_scan'], selector, step_limit=200000) == 1
             compare(step)
             index += 1
+
+        if expected_counts is not None:
+            compare_counts(expected_counts)
 
     def wifi_rx_chain(self, selector, wrapped, lengths, mode='normal'):
         stock, rebuilt, bases = self.wifi_rx_rings(2, (1, 0), (768, 768), True)
@@ -1578,12 +1610,19 @@ def main():
     counts['wifi_rx_tdma_irq'] = 8
     route_modes = ('untranslated', 'rxd_error_25', 'rxd_error_28', 'rxd_error_29',
                    'limited', 'disabled', 'forced', 'force_last_zero',
-                   'other_policy', 'normal_host', 'normal_no_wcid', 'normal_nondat', 'host_full', 'tdma_full')
+                   'other_policy', 'normal_host', 'normal_no_wcid', 'normal_nondat', 'host_full', 'tdma_full',
+                   'normal_rxd_error_25', 'normal_untranslated')
     route_cases = tuple((selector, 'tdma', groups) for selector, groups in itertools.product(range(2), range(16)))
     route_cases += tuple(itertools.product(range(2), route_modes, (0,)))
     for case in route_cases:
         pair.wifi_rx_route(*case)
     counts['wifi_rx_classified_route'] = len(route_cases)
+    counter_sequences = (((('rx_retry', 100),), 1, 1), ((100, 102, 101), 2, 3), ((100, 100), 1, 1))
+    counter_cases = tuple(itertools.product(range(2), (False, True), counter_sequences))
+    for selector, bridge, (steps, in_order, dispatched) in counter_cases:
+        pair.wifi_rx_ba(selector, (8, 99), steps, bridge=bridge,
+                        expected_counts=(in_order, 0, len(steps) + (dispatched if bridge else 0)))
+    counts['wifi_rx_ba_counters'] = len(counter_cases)
     for selector, behavior in itertools.product(range(2), ('release_retry', 'ba_pending')):
         pair.wifi_rx_route(selector, behavior)
     ba_scenarios = (((8, 99), (100, 103, 103, 102, 101, 100, 116, 115, 117)),
