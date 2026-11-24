@@ -1,29 +1,31 @@
-# 原厂行为基础版状态
+# 原厂兼容阶段状态
 
-这版实现把静态分析中足以确定的启动和寄存器行为落到可编译的 RV32 源码，作为阶段一的代码基线。当前构建产物是 ELF，不是可直接替换的原厂固件。任何 MMIO 路径都没有在 AN7581 实机运行验证。
+当前产物为 `build/lab.elf` 和独立 RAM 载荷。原厂加载地址、八核复位写序和 host 同步 mailbox 已在原厂 `Image` 与 DT 中闭合，参见 [加载与地址契约](firmware-contract.md)。
 
-## 已落地
+## 已实现
 
-- 8 个 `mhartid` 范围检查、每 hart 16 KiB 独立栈顶、hart0 BSS 清零和 secondary release。
-- 完整整数寄存器 trap frame、`mcause/mepc/mtval` 读取、外部 PLIC claim/dispatch/complete 和未处理异常停机。
-- PLIC 优先级、source 8–14 与 22 handler 注册、enable/context 候选布局。
-- `0x1EC10000` UART 初始化、阻塞 TX、RX 查询和简单 echo ISR。
-- `0x1EC0C000` mailbox 初始化；NPU 向 host 通知的可见字段、序号自增、30 次轮询和 3-bit 返回值。
-- per-hart mailbox 参数/状态快照及完成位写回。未注册任务会返回错误码；无效状态走初始化返回码。
-- `0x40000000` 共享命令窗口读取和通用 funcType 1/2/3/4 函数表分派 API，保留静态分析观察到的 ID 上限；当前表没有填入未知的原厂 handler。
-- `npu_wifi.ko` 调用者中可确认的 `0x11`、`0x01`、`0x10` 消息格式检查和状态保存。
+- 8-hart M-mode 启动骨架、每核 16 KiB 实验栈、BSS 初始化、trap/PLIC 和 UART。hart0 初始化 10 ms 定时器，hart2 处理 timer IRQ，更新 BA 时钟。
+- Mailbox 参数与状态截断、中断确认、同步完成、异步回包和每核快照。NPU 通知复现信号量 30 的申请、读取、释放序列；通知状态先读一次，再最多重试 30 次。
+- hart0 槽 0 的共享命令分派，按类型/ID 查表，并保留 16 位 handler 返回值。合法但未接入的 handler 返回 `1`，越界 ID 返回 `0`。
+- 默认接入 type 1 的 `SET 0/1/3/4/5/6/7/8/9/10/11/12/14/16/18/29`，覆盖 PCIe RX 环、驱动和 BA 配置、删站、packet-buffer 地址、force-to-CPU、PCIe 端口、NoBA 与按 TID 分流策略。重建版校验报文长度和参数边界，按实际字段宽度读取。
+- 冷启动按原厂顺序初始化 SRAM、3000 项共享 RX 包池和 2000/5000 项 ID 表。`GET 3` 按 selector 复用或分配 32 字节对齐的计数区。
+- Connac2 `SET 1 → GET 4` 按共享包池顺序分配 buffer ID，写两环描述符和 PCIe 映射。重建版校验包池、端口和描述符数量，环完整后才返回基址；同尺寸重复初始化幂等，尺寸变更直接拒绝。
+- `SET 1` 按原厂顺序分配辅助 SRAM，初始化 12/16 字节工作队列、共享暂存、每环计数区及缓冲账本。共享区只在第一次成功设置 RX 环时清空，第二环启动时保留已有内容。
+- 两条 Connac2 环均支持单缓冲 RX 消费和补环，复现各自的 PCIe 索引回写节奏。缺 ID 时复用旧缓冲；正常收包把旧 ID 交给调用方，显式归还后才重新进入共享池。
+- 已接通单段下送 host 的 16 字节工作队列。沿原厂顺序发布条目、DMA 拷贝、提交 host 描述符和索引，再归还旧 ID；DMA 超时留住源缓冲，归还锁忙只重试归还。两条 512 项 host 环由 hart3 串行消费。
+- 多段 RX 已接通两种下送路径：短包合并后走 16 字节队列，长包保留分片走 12 字节队列。两条环均支持跨尾回绕，并在提交首分片前检查整组 host 槽位。
+- 已实现原厂双 TDMA 提交环、完成 FIFO 与未命中回退：ID 在提交后由 TDMA 持有，完成时直接归还或移交 host 队列；锁忙时保留 FIFO 条目。引擎初始化及消费游标检查已接启动和 IRQ，hart3 轮询完成 FIFO；原厂指定板型回到 host 路径。
+- 已把单段 RXD 解析和 `0x5ae6` 策略接到普通 host、带策略标记的 host、TDMA 和直接归还路径。MPDU 与 A‑MSDU 支持 `SET 4` 开关、BA 重排、`SET 16` BAR 和超时释放。`SET 6` 排空目标 WCID 的八个 TID，再恢复默认 BA 状态；删后可重建。乱序 A‑MSDU 组内遇锁忙时保留剩余子帧续排。单段补环缺 ID 时清理当前频段的活动 BA，再复用原描述符。
+- 双频 RX 服务入口在读描述符前巡检 BA，之后选择单段分类或分片处理；分类锁忙后重试同一缓冲，不重复推进 RX 环。Connac2 模式由 hart1 轮询，selector 1 就绪后优先服务该环，否则服务已就绪的 selector 0。
 
-## 尚未恢复
+## 离线回归
 
-- `copy_file_to_ram()`、`boot_npu_all_cores()` 和 `set_npu_needed_info()` 的实际实现、代码加载/复位序列及地址转换。
-- Host `host_notify_npuMbox()` 的 transport、DMA descriptor、应答结构、校验、同步、并发与超时语义。
-- 固件内 31 项/10 项及 funcType 2/4 的真实 handler 内容；仅凭调用者字符串和跳表边界无法重建函数语义。
-- 每核 mailbox 的完整登记/调用协议、`0x40000000` 命令窗口如何与 host DMA transport 对接，以及每个 WLAN/MT7916 命令的返回结构。
-- `npu_data.bin` parser、真实 PLIC context/enable bank 映射、所有 MMIO 寄存器语义、时钟档位和完整多核 Wi-Fi datapath。
-- 原厂异常日志/printf、所有 procfs 行为、STA/descriptor/BA/RRO/PCIe offload 业务。
+`make check` 验证产物、原厂样本哈希并运行 host 单测。`make stock-diff` 使用 Unicorn 和 pyelftools 执行原厂 RV32 与重建 ELF：2,463 组对照，另有 92 组重建版边界与故障测试。本轮新增删站、定时中断、RX 服务、TDMA 启动与 IRQ 游标、hart/DMA 的对照。BA 差分逐步比较 host 工作条目、TDMA 提交、归还 ID、队列节点与子帧、时间戳和窗口状态。模拟器提供 DMA 完成与 TDMA FIFO 条目；原厂日志、轮询延时和早期单段夹具的 RX 分类使用桩。多段夹具将原厂描述符临时栈中的保留位初始化为零。
 
-## 当前关键差异
+`make boot-smoke` 的三个冷启动场景验证 hart0–3 进入载荷、各核栈、保留 host 配置、定时器装载及 TDMA 板型门控。`build/stock-mailbox-diff.json`、`build/boot-smoke.json` 与 `build/ram-payload.json` 使用同一个 ELF，SHA-256 为 `f6882c8a651fc02b66a5ec22c55c27c662b03bf3787048e4b36403aaf15549bc`。
 
-当前 PLIC 默认 handler 只输出中断号；mailbox 收到有效但未实现的命令会以错误码完成，不能替代原厂功能。`npu_wifi_apply_message()` 只更新三个配置字段，也没有连接到缺失的 host transport。固件在完成原厂 handler 表及请求响应回归前，不能标记为原厂兼容。
+## 下一批验收
 
-下一步按 [PLAN.md](../PLAN.md) 阶段一执行：先定位 host helper 实现，闭合 command buffer 到固件 handler 的实际调用，再逐个还原原厂 handler 并建立差分向量。
+1. 核对多段补环缺 ID 行为、补运行时计数器和其它模式分流。见 [Connac2 RX 到 TDMA](npu-firmware-behavior.md#56-connac2-rx-到-tdma)。
+2. 恢复 RRO、PPE/Wi-Fi 转发和诊断；分别补齐 hart0 槽 1 隧道命令、特殊 host slot 和各 hart 初始化。
+3. 将已导出的 RAM 载荷接到独立 FIT 的摘要校验路径。在隔离 RAM 中依次验收启动、实际中断映射与 Wi-Fi/PPE 控制面和数据面，之后进入自定义指令阶段。

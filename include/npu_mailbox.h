@@ -12,11 +12,16 @@ typedef uint32_t (*npu_mbox_handler_t)(uint32_t function_id,
                                         uint32_t argument0,
                                         uint32_t argument1,
                                         uint32_t *result);
+typedef uint16_t (*npu_mbox_slot_handler_t)(uint32_t parameter, uint16_t length);
 
 struct npu_wifi_message_state {
     uint32_t band0_on_cpu;
     uint32_t packet_buffer_address;
     uint32_t force_to_cpu;
+    uint32_t driver_model;
+    uint32_t ba_node_address;
+    uint32_t pcie_port_type;
+    uint32_t pcie_rx_csr[2];
 };
 
 struct npu_mailbox_snapshot {
@@ -27,8 +32,11 @@ struct npu_mailbox_snapshot {
     uint32_t status;
 };
 
+void npu_wifi_memory_init(void);
 void npu_mailbox_init(void);
 void npu_mailbox_interrupt(uint32_t source);
+int npu_mbox_register_slot(uint32_t hart_id, uint32_t command,
+                           npu_mbox_slot_handler_t handler);
 uint32_t npu_notify_host(uint32_t destination, uint32_t command,
                          uint16_t argument);
 int npu_mbox_register(uint32_t function_type, uint32_t function_id,
@@ -36,8 +44,8 @@ int npu_mbox_register(uint32_t function_type, uint32_t function_id,
 uint32_t npu_mbox_dispatch(uint32_t command_word, uint32_t function_id,
                            uint32_t argument0, uint32_t argument1,
                            uint32_t *result);
-uint32_t npu_mbox_dispatch_shared(uint32_t shared_offset, uint32_t *result);
-int npu_wifi_apply_message(const volatile uint8_t *message, size_t length);
+uint32_t npu_mbox_dispatch_shared(uint32_t shared_offset, uint16_t length,
+                                  uint32_t *result);
 const struct npu_wifi_message_state *npu_wifi_state(void);
 const struct npu_mailbox_snapshot *npu_mailbox_last_snapshot(void);
 

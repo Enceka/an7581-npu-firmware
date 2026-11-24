@@ -1,0 +1,51 @@
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+from elftools.elf.elffile import ELFFile
+
+
+def describe(path):
+    content = path.read_bytes()
+    return {'name': path.name, 'bytes': len(content), 'sha256': hashlib.sha256(content).hexdigest()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Verify lab RV32 RAM payload layout and record load hashes')
+    parser.add_argument('--build', type=Path, required=True)
+    build = parser.parse_args().build
+    elf_path = build / 'lab.elf'
+    code = build / 'ram-npu_rv32.bin'
+    data = build / 'ram-npu_data.bin'
+    with elf_path.open('rb') as source:
+        elf = ELFFile(source)
+        text = elf.get_section_by_name('.text')
+        bss = elf.get_section_by_name('.bss')
+        stack = elf.get_section_by_name('.stack')
+        loads = [segment for segment in elf.iter_segments()
+                 if segment['p_type'] == 'PT_LOAD' and segment['p_filesz']]
+        if (elf.elfclass != 32 or not elf.little_endian or elf['e_machine'] != 'EM_RISCV' or
+                elf['e_entry'] != 0x84000000 or text['sh_addr'] != elf['e_entry'] or
+                text['sh_size'] > 0x18000 or text.data() != code.read_bytes() or len(loads) != 1 or
+                loads[0]['p_paddr'] != text['sh_addr'] or loads[0].data() != text.data()):
+            raise SystemExit('Unexpected RV32 text or raw payload layout')
+        if (bss['sh_type'] != 'SHT_NOBITS' or bss['sh_addr'] != 0x3E900000 or
+                bss['sh_size'] > 0x8000 or stack['sh_type'] != 'SHT_NOBITS' or
+                stack['sh_addr'] != 0x84018000 or stack['sh_size'] != 0x20000):
+            raise SystemExit('Unexpected RV32 local SRAM or stack layout')
+
+    data.write_bytes(bytes(4))
+    manifest = {
+        'purpose': 'isolated RAM validation only',
+        'elf': describe(elf_path),
+        'code': {**describe(code), 'npu_address': '0x84000000'},
+        'data': {**describe(data), 'npu_address': '0x3e900000', 'host_address': '0x1e900000'},
+    }
+    output = build / 'ram-payload.json'
+    output.write_text(json.dumps(manifest, indent=2) + '\n')
+    print(f'PASS: raw RV32 payload and companion data verified: {output}')
+
+
+if __name__ == '__main__':
+    main()

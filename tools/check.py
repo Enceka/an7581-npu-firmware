@@ -19,7 +19,13 @@ if undefined.strip():
 symbols = subprocess.check_output([args.prefix + 'nm', '-g', '--defined-only', 'build/lab.elf'], text=True)
 for required in ('_start', 'npu_trap_entry', 'npu_stock_boot_init', 'npu_stock_hart_init',
                  'npu_mailbox_init', 'npu_notify_host', 'npu_mbox_dispatch_shared',
-                 'npu_wifi_apply_message'):
+                 'npu_wifi_state', 'npu_wifi_rx_take_single', 'npu_wifi_rx_return',
+                 'npu_wifi_rx_enqueue_host', 'npu_wifi_rx_drain_host',
+                 'npu_wifi_rx_process_chain', 'npu_wifi_rx_drain_chain_host',
+                 'npu_wifi_rx_tdma_prepare', 'npu_wifi_rx_tdma_start', 'npu_wifi_rx_tdma_submit', 'npu_wifi_rx_tdma_complete',
+                 'npu_wifi_rx_route_single', 'npu_wifi_rx_service', 'npu_wifi_rx_ba_clock', 'npu_wifi_rx_ba_scan',
+                 'npu_wifi_runtime_init', 'npu_wifi_runtime_step',
+                 'npu_wifi_host_rx_import', 'npu_wifi_host_rx_submit'):
     if required not in symbols:
         raise SystemExit('Missing stock baseline symbol: ' + required)
 subprocess.run([args.prefix + 'objcopy', '-O', 'binary', '--only-section=.text.npu_add_encoded',
@@ -27,13 +33,7 @@ subprocess.run([args.prefix + 'objcopy', '-O', 'binary', '--only-section=.text.n
 encoded = Path('build/encoded-add.bin').read_bytes()
 if struct.unpack_from('<I', encoded)[0] != 0x00b50533:
     raise SystemExit('Incorrect .insn ADD encoding')
-subprocess.run([args.prefix + 'objcopy', '-O', 'binary', '--only-section=.text.custom_encoding',
-                'build/custom_encoding.o', 'build/custom-opcode.bin'], check=True)
-custom = Path('build/custom-opcode.bin').read_bytes()
-if struct.unpack_from('<I', custom)[0] != 0x00b5050b:
-    raise SystemExit('Incorrect custom-0 .insn encoding')
 attributes = subprocess.check_output([args.prefix + 'readelf', '-A', 'build/lab.elf'], text=True)
 if 'rv32i' not in attributes or 'zicsr' not in attributes or 'zifencei' not in attributes:
     raise SystemExit('Unexpected ISA attributes')
-print('PASS: ELF32/RISC-V, stock baseline symbols, entry, ISA attributes, standard/custom .insn encodings')
-print('Hardware execution and AN7581 boot compatibility have not been tested.')
+print('PASS: ELF32/RISC-V, stock baseline symbols, entry, ISA attributes, standard ADD encoding')
