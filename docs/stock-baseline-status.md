@@ -16,16 +16,26 @@
 - 多段 RX 已接通两种下送路径：短包合并后走 16 字节队列，长包保留分片走 12 字节队列。两条环均支持跨尾回绕，并在提交首分片前检查整组 host 槽位。
 - 已实现原厂双 TDMA 提交环、完成 FIFO 与未命中回退：ID 在提交后由 TDMA 持有，完成时直接归还或移交 host 队列；锁忙时保留 FIFO 条目。引擎初始化及消费游标检查已接启动和 IRQ，hart3 轮询完成 FIFO；原厂指定板型回到 host 路径。
 - 已把单段 RXD 解析和 `0x5ae6` 策略接到普通 host、带策略标记的 host、TDMA 和直接归还路径。MPDU 与 A‑MSDU 支持 `SET 4` 开关、BA 重排、`SET 16` BAR 和超时释放。`SET 6` 排空目标 WCID 的八个 TID，再恢复默认 BA 状态；删后可重建。乱序 A‑MSDU 组内遇锁忙时保留剩余子帧续排。单段补环缺 ID 时清理当前频段的活动 BA，再复用原描述符。
-- 双频 RX 服务入口在读描述符前巡检 BA，之后选择单段分类或分片处理；分类锁忙后重试同一缓冲，不重复推进 RX 环。Connac2 模式由 hart1 轮询，selector 1 就绪后优先服务该环，否则服务已就绪的 selector 0。
+- 双频 RX 服务入口在读描述符前巡检 BA，之后选择单段分类或分片处理；分类锁忙后重试同一缓冲，不重复推进 RX 环。Connac2 模式由 hart1 轮询，每轮按 `1,0` 分别服务所有已就绪的环。
 
 ## 离线回归
 
 `make check` 验证产物、原厂样本哈希并运行 host 单测。`make stock-diff` 使用 Unicorn 和 pyelftools 执行原厂 RV32 与重建 ELF：2,463 组对照，另有 92 组重建版边界与故障测试。本轮新增删站、定时中断、RX 服务、TDMA 启动与 IRQ 游标、hart/DMA 的对照。BA 差分逐步比较 host 工作条目、TDMA 提交、归还 ID、队列节点与子帧、时间戳和窗口状态。模拟器提供 DMA 完成与 TDMA FIFO 条目；原厂日志、轮询延时和早期单段夹具的 RX 分类使用桩。多段夹具将原厂描述符临时栈中的保留位初始化为零。
 
-`make boot-smoke` 的三个冷启动场景验证 hart0–3 进入载荷、各核栈、保留 host 配置、定时器装载及 TDMA 板型门控。`build/stock-mailbox-diff.json`、`build/boot-smoke.json` 与 `build/ram-payload.json` 使用同一个 ELF，SHA-256 为 `f6882c8a651fc02b66a5ec22c55c27c662b03bf3787048e4b36403aaf15549bc`。
+`make boot-smoke` 的三个冷启动场景验证 hart0–3 进入载荷、各核栈、保留 host 配置、定时器装载及 TDMA 板型门控。制作实验 FIT 时核对 `build/stock-mailbox-diff.json`、`build/boot-smoke.json` 与 `build/ram-payload.json` 中的 ELF 摘要。
+
+## CT243 RAM 实测
+
+首次重建镜像成功从 RAM 启动，Linux 驱动核对了 NPU 固件摘要，注册了 Connac2 包池并启用 WFDMA 和 Hostadpt RX。双频 AP 启动后，Mac 在 5 GHz 上关联失败。切回 CT243 原 NPU 固件，同一 Mac 在同一信道完成授权，从 `en0` 收到 3/3 个探测回包。
+
+通过 `SET 17` 的 bit 2 启用计数，在保留旧调度的重建版上采样两秒：selector 1 的 `poll` 从 3,945 增至 3,631,313，selector 0 一直为零。CT243 原 NPU 固件同时轮询两环，六秒内两环 `poll` 各增加约 1,220 万次。修复针对 hart1 双环轮询顺序。
+
+修复版（ELF `d47c25de0ba9ee685238c504d22fcf2e91d5e15e8b78cdd49884aed9cf9d4331`）已在同一块板从 RAM 启动。8 秒采样中两环各轮询约 835 万次，selector 0/1 的 `rx_done` 分别增加 430/362，`host` 均为 0。串口看到 160 MHz、信道 36 的 AP，站表为空。两条 16 字节工作队列的首槽均已置有效位；Linux 已提供两条 512 项 host 环，固件内的 host 环基址仍为零，DMA 通道 3 未启动。下一项为 hart3 出队和 host 环导入，验收以 Mac 重新关联并向路由器本机收发为准。
+
+计数开关默认关闭。当前用于实机排查的稳定指标是 `poll`、`rx_done`、单段 `host` 和实际提交 `tdma_submit`；原厂 `+84` 同时计入部分普通 RXD 解析和 TDMA 派发，重建版此项目前只统计提交尝试。BA 顺序与非聚合统计也待补齐。
 
 ## 下一批验收
 
 1. 核对多段补环缺 ID 行为、补运行时计数器和其它模式分流。见 [Connac2 RX 到 TDMA](npu-firmware-behavior.md#56-connac2-rx-到-tdma)。
 2. 恢复 RRO、PPE/Wi-Fi 转发和诊断；分别补齐 hart0 槽 1 隧道命令、特殊 host slot 和各 hart 初始化。
-3. 将已导出的 RAM 载荷接到独立 FIT 的摘要校验路径。在隔离 RAM 中依次验收启动、实际中断映射与 Wi-Fi/PPE 控制面和数据面，之后进入自定义指令阶段。
+3. 在隔离 RAM 中验收修正后的双环关联、实际中断、Wi-Fi/PPE 控制面与数据面，再进入自定义指令阶段。

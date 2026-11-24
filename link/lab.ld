@@ -29,6 +29,7 @@ SECTIONS
     ASSERT(SIZEOF(.data) == 0, "Lab loader has no initialized-data copy implementation")
     ASSERT(SIZEOF(.text) <= LENGTH(CODE), "Lab CODE overflow")
     ASSERT(__bss_end <= ORIGIN(DATA) + LENGTH(DATA), "Lab DATA overflow")
+    ASSERT(__bss_end <= 0x3e9037c8, "Lab BSS overlaps the Connac2 host flag word")
     ASSERT(__hart0_stack_top == 0x8401c000, "Unexpected hart0 stack top")
     ASSERT(__stack_top <= ORIGIN(STACK) + LENGTH(STACK), "Lab STACK overflow")
 }

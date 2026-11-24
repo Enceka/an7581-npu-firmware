@@ -1,5 +1,6 @@
 #include "npu_mailbox.h"
 #include "npu_platform.h"
+#include "npu_wifi_rx.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -22,6 +23,7 @@
 #define COMMAND_WINDOW 0x40000000u
 #define WIFI_PRIMARY_CSR 0x24100540u
 #define WIFI_SECONDARY_CSR 0x20100540u
+#define WIFI_FAST_FLAG 0x3e9037c9u
 #define OUTBOUND_STATUS 0xbcu
 #define SLOT_STATUS(hart) (0x3cu + (hart) * 0x10u)
 
@@ -32,6 +34,7 @@ static uint32_t last_parameter;
 static uint16_t last_length;
 static uint32_t registers[0x100 / sizeof(uint32_t)];
 static uint32_t sram[SRAM_SIZE / sizeof(uint32_t)];
+static uint8_t wifi_fast_flag;
 static uint32_t writes[32][2];
 static unsigned write_count;
 static unsigned status_reads;
@@ -69,6 +72,8 @@ uint32_t npu_test_mmio_read32(uintptr_t address)
 
 uint8_t npu_test_mmio_read8(uintptr_t address)
 {
+    if (address == WIFI_FAST_FLAG)
+        return wifi_fast_flag;
     assert(address == COMMAND_WINDOW + 8u);
     return (uint8_t)shared_command[2];
 }
@@ -89,6 +94,10 @@ void npu_test_mmio_write16(uintptr_t address, uint16_t value)
 
 void npu_test_mmio_write8(uintptr_t address, uint8_t value)
 {
+    if (address == WIFI_FAST_FLAG) {
+        wifi_fast_flag = value;
+        return;
+    }
     assert(address >= SRAM_BASE && address < SRAM_BASE + SRAM_SIZE);
     uint32_t shift = (address & 3u) * 8u;
     uint32_t *word = &sram[(address - SRAM_BASE) / 4u];
@@ -312,6 +321,32 @@ static void test_wifi_rx_rings(void)
     assert(npu_mmio_read32(ring_zero) == 0x92b80000u);
     assert(wifi_configuration_request(0x3fu, 4u, 0u, 12u) == 7u);
     assert(shared_command[2] == 0x1e8077a0u);
+
+    assert(wifi_configuration_request(0x31u, 3u, 0u, 12u) == 7u);
+    uintptr_t counters = shared_command[2] | 0x20000000u;
+    assert(npu_wifi_rx_service(1u) == NPU_WIFI_RX_WORK_EMPTY);
+    assert(npu_mmio_read32(counters + 4u) == 0u);
+    assert(wifi_configuration_request(0x10u, 17u, 0xaabbcc04u, 8u) == 3u);
+    assert(wifi_fast_flag == 0u);
+    assert(wifi_configuration_request(0x10u, 17u, 0xaabbcc04u, 9u) == 7u);
+    assert(wifi_fast_flag == 4u);
+    assert(npu_wifi_rx_service(1u) == NPU_WIFI_RX_WORK_EMPTY);
+    assert(npu_mmio_read32(counters + 4u) == 1u);
+    npu_mmio_write32(ring_one + 4u, 0x80400000u);
+    assert(npu_wifi_rx_service(1u) == NPU_WIFI_RX_WORK_EMPTY);
+    assert(npu_mmio_read32(counters + 8u) == 1u);
+    assert(wifi_configuration_request(0x10u, 17u, 0u, 9u) == 7u);
+    assert(npu_wifi_rx_service(1u) == NPU_WIFI_RX_WORK_EMPTY);
+    assert(npu_mmio_read32(counters + 4u) == 2u);
+    assert(npu_mmio_read32(counters + 8u) == 1u);
+    assert(wifi_configuration_request(0x30u, 3u, 0u, 12u) == 7u);
+    uintptr_t other_counters = shared_command[2] | 0x20000000u;
+    assert(wifi_configuration_request(0x10u, 17u, 4u, 9u) == 7u);
+    for (unsigned pass = 1u; pass <= 4u; ++pass) {
+        npu_wifi_runtime_step(1u);
+        assert(npu_mmio_read32(counters + 4u) == 2u + pass);
+        assert(npu_mmio_read32(other_counters + 4u) == pass);
+    }
 }
 
 static void test_notify_host_status(void)

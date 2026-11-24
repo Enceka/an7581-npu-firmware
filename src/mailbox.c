@@ -30,6 +30,7 @@
 #define NPU_WIFI_FORCE_TO_CPU_ID 12u
 #define NPU_WIFI_PCIE_PORT_TYPE_ID 14u
 #define NPU_WIFI_BA_BAR_ID 16u
+#define NPU_WIFI_FAST_FLAG_ID 17u
 #define NPU_WIFI_BAND0_ON_CPU_ID 18u
 #define NPU_WIFI_RATE_LIMIT_ID 29u
 #define NPU_WIFI_PCIE_START 0x20000000u
@@ -37,6 +38,18 @@
 #define NPU_WIFI_RX_CPU_INDEX_OFFSET 8u
 #define NPU_WIFI_RX_CPU_INDEX_INITIAL 767u
 #define NPU_WIFI_DBG_COUNTER_ID 3u
+#define NPU_WIFI_FAST_FLAG 0x3e9037c9u
+#define NPU_WIFI_STATS_ENABLE 4u
+#define NPU_WIFI_STATS_POLL 4u
+#define NPU_WIFI_STATS_RX_DONE 8u
+#define NPU_WIFI_STATS_NO_BUFFER 16u
+#define NPU_WIFI_STATS_HOST 48u
+#define NPU_WIFI_STATS_TDMA_ATTEMPT 84u
+#define NPU_WIFI_STATS_TDMA_FULL 252u
+#define NPU_WIFI_STATS_TDMA_SUBMIT 316u
+#define NPU_WIFI_STATS_FREE_ID 4u
+#define NPU_WIFI_STATS_UNBIND 8u
+#define NPU_WIFI_STATS_ENQUEUE_FAIL 12u
 #define NPU_WIFI_RXDESC_BASE_ID 4u
 #define NPU_SRAM_START 0x3e800000u
 #define NPU_SRAM_SIZE 0x78000u
@@ -223,6 +236,7 @@ static uint32_t wifi_pool_read;
 static uint32_t wifi_pool_write;
 static struct npu_wifi_rx_ring wifi_rx_rings[2];
 static struct npu_wifi_rx_cursor wifi_rx_cursors[2];
+static volatile uint32_t wifi_stats_base[3];
 static struct npu_wifi_rx_pending wifi_rx_pending[2];
 static uint32_t wifi_rx_station[2];
 static volatile uint32_t wifi_rx_ba_pending;
@@ -299,10 +313,20 @@ static void npu_sram_fill_ids(uint32_t address, uint32_t count)
         npu_mmio_write32(address + index * 2u, index | ((index + 1u) << 16u));
 }
 
+static void wifi_stats_count(uint32_t selector, uint32_t offset)
+{
+    if ((npu_mmio_read8(NPU_WIFI_FAST_FLAG) & NPU_WIFI_STATS_ENABLE) == 0u)
+        return;
+    uintptr_t base = wifi_stats_base[selector];
+    if (base != 0u)
+        npu_mmio_write32(base + offset, npu_mmio_read32(base + offset) + 1u);
+}
+
 void npu_wifi_memory_init(void)
 {
     if (wifi_pool_base != 0u)
         return;
+    npu_mmio_write8(NPU_WIFI_FAST_FLAG, 0u);
     for (uint32_t offset = 0u; offset < NPU_SRAM_SIZE; offset += 4u)
         npu_mmio_write32(NPU_SRAM_START + offset, 0u);
 
@@ -327,6 +351,7 @@ void npu_wifi_memory_init(void)
     wifi_pool_write = 0u;
     wifi_rx_region_base = rx_region;
     wifi_pool_base = pool;
+    wifi_stats_base[2] = counters;
     wifi_rx_ba_flush_one = 10u;
     wifi_rx_ba_flush_all = 25u;
 }
@@ -408,6 +433,7 @@ enum npu_wifi_rx_result npu_wifi_rx_take_single(uint32_t selector,
         return NPU_WIFI_RX_EMPTY;
     if ((control & NPU_WIFI_RX_DESC_LAST) == 0u)
         return NPU_WIFI_RX_CHAIN;
+    wifi_stats_count(selector, NPU_WIFI_STATS_RX_DONE);
     uint32_t length = (control >> 16u) & NPU_WIFI_RX_DESC_LENGTH_MASK;
     uint32_t old_id = ring->buffer_ids[index];
     if (length == 0u || length > NPU_WIFI_RX_DESC_LENGTH || old_id >= NPU_WIFI_POOL_COUNT)
@@ -447,6 +473,7 @@ enum npu_wifi_rx_result npu_wifi_rx_take_single(uint32_t selector,
             return NPU_WIFI_RX_RETRY;
         if (flush == NPU_WIFI_RX_WORK_INVALID)
             return NPU_WIFI_RX_INVALID;
+        wifi_stats_count(selector, NPU_WIFI_STATS_NO_BUFFER);
     }
     npu_io_fence();
     wifi_rx_rearm(descriptor, control >> 16u);
@@ -684,6 +711,7 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
         packet->length < 2u || header_length >= packet->length - 2u)
         return NPU_WIFI_RX_WORK_INVALID;
 
+    wifi_stats_count(selector, NPU_WIFI_STATS_TDMA_ATTEMPT);
     uintptr_t registers = NPU_WIFI_TDMA_BASE + selector * NPU_WIFI_TDMA_RING_STRIDE;
     uint32_t index = wifi_rx_tdma_next[selector];
     uint32_t consumer = npu_mmio_read32(registers + 12u);
@@ -691,8 +719,10 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
     uintptr_t slot = wifi_rx_tdma_base + (selector * NPU_WIFI_TDMA_RING_SIZE + index) *
                      NPU_WIFI_TDMA_DESC_SIZE;
     if (consumer >= NPU_WIFI_TDMA_RING_SIZE || free < 10u ||
-        (npu_mmio_read32(slot + 4u) & NPU_WIFI_TDMA_DESC_AVAILABLE) == 0u)
+        (npu_mmio_read32(slot + 4u) & NPU_WIFI_TDMA_DESC_AVAILABLE) == 0u) {
+        wifi_stats_count(selector, NPU_WIFI_STATS_TDMA_FULL);
         return NPU_WIFI_RX_WORK_FULL;
+    }
 
     uint32_t hart = npu_hart_id() & 0xffu;
     uint32_t granted;
@@ -720,6 +750,7 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
     npu_mmio_write32(slot + 16u, NPU_WIFI_PACKET_WINDOW | (buffer_id << 14u));
     npu_mmio_write32(slot + 8u, NPU_WIFI_PACKET_WINDOW | ((packet->address + offset) & NPU_WIFI_PACKET_MASK));
     npu_mmio_write32(slot + 4u, length < 60u ? 60u : length);
+    wifi_stats_count(selector, NPU_WIFI_STATS_TDMA_SUBMIT);
     npu_io_fence();
     index = (index + 1u) & (NPU_WIFI_TDMA_RING_SIZE - 1u);
     npu_mmio_write32(registers + 8u, index);
@@ -768,6 +799,7 @@ enum npu_wifi_rx_work_result npu_wifi_rx_tdma_complete(void)
             if (result == NPU_WIFI_RX_WORK_RETRY)
                 return result;
             if (result == NPU_WIFI_RX_WORK_DONE) {
+                wifi_stats_count(2u, NPU_WIFI_STATS_UNBIND);
                 status = 0;
                 goto acknowledge;
             }
@@ -775,8 +807,15 @@ enum npu_wifi_rx_work_result npu_wifi_rx_tdma_complete(void)
         status = wifi_rx_release(buffer_id, WIFI_RX_TDMA);
         if (status == NPU_WIFI_RX_RETRY)
             return NPU_WIFI_RX_WORK_RETRY;
-        if (status == 0 && (completion & NPU_WIFI_TDMA_DONE_RELEASE) == 0u)
-            status = NPU_WIFI_RX_WORK_DROPPED;
+        if (status == 0) {
+            if ((completion & NPU_WIFI_TDMA_DONE_RELEASE) != 0u) {
+                wifi_stats_count(2u, NPU_WIFI_STATS_FREE_ID);
+            } else {
+                wifi_stats_count(2u, NPU_WIFI_STATS_UNBIND);
+                wifi_stats_count(2u, NPU_WIFI_STATS_ENQUEUE_FAIL);
+                status = NPU_WIFI_RX_WORK_DROPPED;
+            }
+        }
     }
 acknowledge:
     npu_io_fence();
@@ -1237,6 +1276,7 @@ static enum npu_wifi_rx_result wifi_rx_scan_chain(uint32_t selector, struct npu_
         uint32_t control = npu_mmio_read32(wifi_rx_descriptor(selector, index) + NPU_WIFI_RX_DESC_STATUS);
         if ((control & NPU_WIFI_RX_DESC_DONE) == 0u)
             return NPU_WIFI_RX_EMPTY;
+        wifi_stats_count(selector, NPU_WIFI_STATS_RX_DONE);
         uint32_t length = (control >> 16u) & NPU_WIFI_RX_DESC_LENGTH_MASK;
         uint32_t id = ring->buffer_ids[index];
         if (length == 0u || length > NPU_WIFI_RX_DESC_LENGTH || id >= NPU_WIFI_POOL_COUNT)
@@ -1348,6 +1388,8 @@ enum npu_wifi_rx_result npu_wifi_rx_process_chain(uint32_t selector)
     }
     uint16_t new_ids[NPU_WIFI_RX_CHAIN_MAX];
     bool accepted = space && wifi_rx_reserve_chain(&chain, merge ? 1u : chain.count, new_ids);
+    if (space && !accepted)
+        wifi_stats_count(selector, NPU_WIFI_STATS_NO_BUFFER);
     npu_io_fence();
     uint32_t index = cursor->next;
     uint32_t dest = accepted && merge ? NPU_COMMAND_WINDOW |
@@ -1411,6 +1453,7 @@ enum npu_wifi_rx_work_result npu_wifi_rx_service(uint32_t selector)
         return NPU_WIFI_RX_WORK_INVALID;
     if (wifi_rx_rings[selector].count == 0u)
         return NPU_WIFI_RX_WORK_EMPTY;
+    wifi_stats_count(selector, NPU_WIFI_STATS_POLL);
 
     struct npu_wifi_rx_pending *pending = &wifi_rx_pending[selector];
     if (pending->packet.address == 0u) {
@@ -1483,6 +1526,8 @@ enum npu_wifi_rx_work_result npu_wifi_rx_drain_host(uint32_t selector)
             ring->pending = NPU_WIFI_RX_WORK_DMA_STALLED;
             return ring->pending;
         }
+        if (status == 0)
+            wifi_stats_count(selector, NPU_WIFI_STATS_HOST);
         ring->pending = status == 0 ? NPU_WIFI_RX_WORK_DONE : NPU_WIFI_RX_WORK_DROPPED;
     }
 
@@ -1636,12 +1681,12 @@ void npu_wifi_runtime_step(uint32_t hart)
     if (state->driver_model != 2u)
         return;
     if (hart == 1u) {
-        uint32_t selector = wifi_rx_rings[1].count != 0u;
-        if (selector == 1u && wifi_rx_pending[0].packet.address != 0u)
-            npu_wifi_rx_service(0u);
-        if (wifi_rx_rings[selector].count != 0u) {
-            npu_io_fence();
-            npu_wifi_rx_service(selector);
+        for (uint32_t remaining = 2u; remaining != 0u; --remaining) {
+            uint32_t selector = remaining - 1u;
+            if (wifi_rx_rings[selector].count != 0u) {
+                npu_io_fence();
+                npu_wifi_rx_service(selector);
+            }
         }
     } else if (hart == 3u) {
         if (wifi_rx_tdma_started)
@@ -1749,6 +1794,8 @@ static uint32_t wifi_debug_counter_handler(uint32_t function_id, uint32_t comman
     uint16_t id = selector == 0u ? 10u : selector == 1u ? 9u : 11u;
     uint32_t size = selector < 2u ? 1000u : 120u;
     uint32_t address = npu_sram_alloc(id, size);
+    if (address != 0u)
+        wifi_stats_base[selector < 2u ? selector : 2u] = address;
     npu_mmio_write32(command_address + 8u, address & NPU_SRAM_HOST_MASK);
     return 1u;
 }
@@ -1969,6 +2016,11 @@ static uint32_t wifi_config_handler(uint32_t function_id, uint32_t command_addre
             return 0u;
         return wifi_rx_ba_bar(npu_mmio_read32(command_address) & 0xfu,
                               npu_mmio_read32(command_address + 8u));
+    case NPU_WIFI_FAST_FLAG_ID:
+        if (length < 9u)
+            return 0u;
+        npu_mmio_write8(NPU_WIFI_FAST_FLAG, npu_mmio_read8(command_address + 8u));
+        return 1u;
     case NPU_WIFI_BAND0_ON_CPU_ID:
         if (length < 9u)
             return 0u;
@@ -2022,6 +2074,7 @@ void npu_mailbox_init(void)
     npu_mbox_register(1u, NPU_WIFI_FORCE_TO_CPU_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_PCIE_PORT_TYPE_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_BA_BAR_ID, wifi_config_handler);
+    npu_mbox_register(1u, NPU_WIFI_FAST_FLAG_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_BAND0_ON_CPU_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_RATE_LIMIT_ID, wifi_config_handler);
     npu_mbox_register(3u, NPU_WIFI_DBG_COUNTER_ID, wifi_debug_counter_handler);
