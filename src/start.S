@@ -18,10 +18,6 @@ _start:
     slli t1, t0, 14
     add sp, sp, t1
     bnez t0, .Lsecondary_wait
-    li t4, 0x1ec0c140
-    lw t4, 0(t4)
-    li t5, -1
-    beq t4, t5, .Lprimary_init
 .Lbss_clear:
     bgeu t2, t3, .Lprimary_init
     sw zero, 0(t2)
@@ -67,6 +63,14 @@ _start:
     wfi
     j .Lpark
 .size _start, .-_start
+
+.section .boot_sync,"aw",@nobits
+.balign 4
+.global npu_secondary_release
+.type npu_secondary_release,@object
+npu_secondary_release:
+    .zero 4
+.size npu_secondary_release, .-npu_secondary_release
 
 .section .text.trap,"ax",@progbits
 .balign 4

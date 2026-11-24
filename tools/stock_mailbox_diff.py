@@ -282,6 +282,7 @@ class FirmwarePair:
     def boot_smoke(self, revision, strap, configuration, tdma):
         _, trace = self.make()
         trace.registers[0x194] = configuration
+        trace.registers[0x140] = 0xFFFFFFFF
         trace.semaphore_indices = (18,)
         trace.cpu.mem_map(SRAM, SRAM_SIZE)
         trace.cpu.mem_map(TDMA & ~0xFFF, 0x3000)
@@ -292,18 +293,49 @@ class FirmwarePair:
         trace.word(CHIP + 0x284, strap)
         trace.word(CLOCK, 7)
         released = self.symbols['npu_secondary_release']
-        trace.word(released, 0xDEADBEEF)
-
-        def stop(cpu, address, size, context):
-            cpu.emu_stop()
-
+        bss_start, bss_end = (self.symbols[name] for name in ('__bss_start', '__bss_end'))
+        assert released == GLOBAL and released + 4 <= bss_start < bss_end
+        trace.cpu.mem_write(GLOBAL, b'\xa5' * 0x8000)
+        trace.word(GLOBAL, 0)
+        trace.cpu.reg_write(UC_RISCV_REG_PC, CODE)
+        reset = trace.cpu.context_save()
+        waiting = {}
+        initialized = []
+        primary = self.symbols['npu_stock_boot_init']
         entry = self.symbols['npu_payload_entry']
-        trace.cpu.hook_add(UC_HOOK_CODE, stop, begin=entry, end=entry)
-        for hart in (0, 1, 2, 3):
+
+        def hart_init(cpu, address, size, context):
+            assert cpu.mem_read(released, 4) == struct.pack('<I', 1), trace.hart
+            initialized.append(trace.hart)
+
+        hart_entry = self.symbols['npu_stock_hart_init']
+        trace.cpu.hook_add(UC_HOOK_CODE, hart_init, begin=hart_entry, end=hart_entry)
+
+        def run(hart, context, end, budget):
             trace.hart = hart
-            trace.cpu.emu_start(CODE, 0, count=1200000)
+            trace.cpu.context_restore(context)
+            trace.cpu.emu_start(trace.cpu.reg_read(UC_RISCV_REG_PC), end, count=budget)
+            return trace.cpu.context_save()
+
+        for hart in range(1, 8):
+            waiting[hart] = run(hart, reset, entry, 100)
+        assert not initialized and not trace.mmio
+        primary_context = run(0, reset, primary, 100000)
+        assert trace.cpu.reg_read(UC_RISCV_REG_PC) == primary
+        assert trace.cpu.mem_read(bss_start, bss_end - bss_start) == bytes(bss_end - bss_start)
+        assert trace.cpu.mem_read(bss_end, 4) == b'\xa5' * 4
+        assert trace.cpu.mem_read(released, 4) == bytes(4)
+        for hart in waiting:
+            waiting[hart] = run(hart, waiting[hart], entry, 100)
+        assert not initialized and not trace.mmio
+        release_context = run(0, primary_context, hart_entry, 1200000)
+        assert trace.cpu.reg_read(UC_RISCV_REG_PC) == hart_entry
+        assert trace.cpu.mem_read(released, 4) == struct.pack('<I', 1)
+        for hart in (*waiting, 0):
+            run(hart, waiting[hart] if hart else release_context, entry, 10000)
             assert trace.cpu.reg_read(UC_RISCV_REG_PC) == entry
             assert trace.cpu.reg_read(UC_RISCV_REG_SP) == 0x8401C000 + hart * 0x4000
+        assert initialized == [*waiting, 0]
         assert trace.registers[0x194] == configuration and trace.registers[0x140] == 0xFFFFFFFF
         assert trace.cpu.mem_read(released, 4) == struct.pack('<I', 1)
         assert trace.cpu.mem_read(TIMER + 0x104, 4) == struct.pack('<I', 250000)
@@ -1536,7 +1568,8 @@ def main():
         profiles = ((0x10, 0, 1, True), (0xF, 1, 0x7A, False), (0xF, 0, 0x320, True))
         for profile in profiles:
             pair.boot_smoke(*profile)
-        result = {'passed': True, 'cold_boot_cases': len(profiles), 'harts_per_case': [0, 1, 2, 3],
+        result = {'passed': True, 'cold_boot_cases': len(profiles), 'harts_per_case': list(range(8)),
+                  'retained_sram': True, 'secondary_first': True,
                   'elf_sha256': hashlib.sha256(elf_bytes).hexdigest(), 'unicorn': __version__}
         args.output.write_text(json.dumps(result, indent=2) + '\n')
         print(f'PASS: {len(profiles)} RV32 cold-boot profiles')

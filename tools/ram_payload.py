@@ -21,6 +21,7 @@ def main():
     with elf_path.open('rb') as source:
         elf = ELFFile(source)
         text = elf.get_section_by_name('.text')
+        sync = elf.get_section_by_name('.boot_sync')
         bss = elf.get_section_by_name('.bss')
         stack = elf.get_section_by_name('.stack')
         loads = [segment for segment in elf.iter_segments()
@@ -30,8 +31,10 @@ def main():
                 text['sh_size'] > 0x18000 or text.data() != code.read_bytes() or len(loads) != 1 or
                 loads[0]['p_paddr'] != text['sh_addr'] or loads[0].data() != text.data()):
             raise SystemExit('Unexpected RV32 text or raw payload layout')
-        if (bss['sh_type'] != 'SHT_NOBITS' or bss['sh_addr'] != 0x3E900000 or
-                bss['sh_size'] > 0x8000 or stack['sh_type'] != 'SHT_NOBITS' or
+        if (sync is None or sync['sh_type'] != 'SHT_NOBITS' or sync['sh_addr'] != 0x3E900000 or
+                sync['sh_size'] != 4 or bss['sh_type'] != 'SHT_NOBITS' or
+                bss['sh_addr'] < sync['sh_addr'] + sync['sh_size'] or
+                bss['sh_addr'] + bss['sh_size'] > 0x3E9037C8 or stack['sh_type'] != 'SHT_NOBITS' or
                 stack['sh_addr'] != 0x84018000 or stack['sh_size'] != 0x20000):
             raise SystemExit('Unexpected RV32 local SRAM or stack layout')
 

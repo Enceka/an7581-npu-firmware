@@ -59,6 +59,8 @@ code_base = 0x84000000    => gp = 0x3e901328
 
 ## 隔离 RAM 实验载荷
 
-`make ram-payload` 用链接 ELF 的 `.text` 导出 `build/ram-npu_rv32.bin`，逐字节核对唯一含文件内容的 LOAD 段。无初始化 `.data`；配套 `build/ram-npu_data.bin` 为四字节零值，供需要两份固件的加载接口使用。冷启动时 RV32 自行清零 BSS 和初始化工作 SRAM。`build/ram-payload.json` 记录两份载荷、ELF 摘要和装载地址。
+`make ram-payload` 用链接 ELF 的 `.text` 导出 `build/ram-npu_rv32.bin`，逐字节核对唯一含文件内容的 LOAD 段。无初始化 `.data`；配套 `build/ram-npu_data.bin` 是四字节零值。CT243 加载器在启动各 hart 前按文件长度写入本地 SRAM，因此每次重载时，`0x3e900000` 的首字为零，其余 SRAM 可保留上一次运行的内容。`build/ram-payload.json` 记录两份载荷、ELF 摘要和装载地址。
+
+该首字专用于 `npu_secondary_release`，由 linker 以 `.boot_sync (NOLOAD)` 固定地址和大小。hart0 在每次重载时清零本镜像的 `__bss_start..__bss_end`，然后执行平台初始化，用 release fence 发布就绪值 `1`；其它七个 hart 在汇编中等待该字，经 acquire fence 后进入 C。mailbox `0x1ec0c140` 保留原有平台初始化写入，BSS 初始化不依赖它的旧值。`make boot-smoke` 用保留的非零 SRAM 和 mailbox 寄存器值交错执行八个 hart，检查清零范围、七个从核的等待和最终运行状态。
 
 CT243 的 Connac2 加载器校验原厂代码与数据，随后在载荷的固定偏移应用其原厂专用短帧补丁。实验 FIT 应使用 NAND 禁用的隔离构建，显式固定实验载荷的两份摘要并保留 IO 回读校验；原厂路径继续使用既有摘要及补丁。实验启动通过串口/TFTP 进入 RAM，先验收 mailbox 和硬件中断，再开启 Mac Wi‑Fi 单向与无线终端间测试。

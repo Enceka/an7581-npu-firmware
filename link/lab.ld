@@ -9,6 +9,7 @@ MEMORY
 SECTIONS
 {
     .text : { KEEP(*(.text.entry)) *(.text*) *(.rodata*) } > CODE
+    .boot_sync ORIGIN(DATA) (NOLOAD) : { KEEP(*(.boot_sync)) } > DATA
     .data : { *(.data*) *(.sdata*) } > DATA
     .bss (NOLOAD) :
     {
@@ -27,6 +28,8 @@ SECTIONS
         __hart0_stack_top = . - 7 * 0x4000;
     } > STACK
     ASSERT(SIZEOF(.data) == 0, "Lab loader has no initialized-data copy implementation")
+    ASSERT(npu_secondary_release == 0x3e900000 && SIZEOF(.boot_sync) == 4, "Release word must match the loader zero word")
+    ASSERT(__bss_start >= npu_secondary_release + 4, "Lab BSS overlaps the release word")
     ASSERT(SIZEOF(.text) <= LENGTH(CODE), "Lab CODE overflow")
     ASSERT(__bss_end <= ORIGIN(DATA) + LENGTH(DATA), "Lab DATA overflow")
     ASSERT(__bss_end <= 0x3e9037c8, "Lab BSS overlaps the Connac2 host flag word")

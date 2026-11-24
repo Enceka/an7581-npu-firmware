@@ -158,7 +158,6 @@
 #define NPU_WIFI_RX_AMSDU_FIRST 3u
 #define NPU_WIFI_RX_POLICY_TIDS 16u
 
-volatile uint32_t npu_secondary_release;
 
 void (*npu_plic_handlers[NPU_PLIC_SOURCE_COUNT])(uint32_t);
 static npu_mbox_handler_t type1_handlers[NPU_MBOX_TYPE1_COUNT];
