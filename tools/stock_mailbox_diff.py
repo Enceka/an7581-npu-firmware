@@ -15,7 +15,7 @@ from unicorn.riscv_const import (
 )
 
 from evidence import STOCK_DIGESTS
-from tunnel_diff import tunnel_cases
+from tunnel_diff import tunnel_cases, tunnel_reassembly_cases
 
 CODE = 0x84000000
 GLOBAL = 0x3E900000
@@ -2056,6 +2056,7 @@ def main():
         return
     counts = {'slot': 0, 'shared': 0, 'notify': 0, 'wifi_setter': 0, 'wifi_counter': 0, 'wifi_rx_rings': 0}
     counts['tunnel_slot'], tunnel_guards = tunnel_cases(pair, CODE, GLOBAL, COMMAND, SRAM)
+    counts['tunnel_reassembly'], tunnel_reassembly_guards = tunnel_reassembly_cases(pair, CODE, GLOBAL, COMMAND)
     hwnat_results = [pair.wifi_hwnat_init(sync) for sync in (False, True)]
     counts['wifi_hwnat_init'] = sum(result[0] for result in hwnat_results)
     counts['wifi_pcie_state'] = sum(pair.wifi_pcie_state(sync) for sync in (False, True))
@@ -2281,6 +2282,7 @@ def main():
     pair.host_rx_dma_timeout()
     result = {'passed': True, 'cases': counts, 'unicorn': __version__, 'stock_sha256': STOCK_DIGESTS['firmware'],
               'rebuild_only_cases': {'tunnel_slot_guards': tunnel_guards,
+                                     'tunnel_reassembly_inputs_release': tunnel_reassembly_guards,
                                      'wifi_rx_error_retry_length_and_no_wrap': 4,
                                      'wifi_hwnat_truncation': sum(result[1] for result in hwnat_results),
                                      'wifi_last_rate_and_init_truncation': sum(result[1] for result in fixed_results),

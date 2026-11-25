@@ -135,8 +135,7 @@ def tunnel_cases(pair, code, globals_base, command, sram):
     invalid = [(0, bytes(50)), (0, bytes([20]) + sample[:50]), (2, bytes(3)),
                (3, bytes([0, 129]) + sample + b'x'), (3, bytes([7, 128]) + sample[:-1]),
                (3, b'\x00'), (4, bytes(15)), (5, struct.pack('<B3xI', 4, 9000)),
-               (5, bytes(7)), (6, bytes(7)),
-               (6, struct.pack('<II', 2, 0)), (7, bytes(3)), (8, b'')]
+               (5, bytes(7)), (6, bytes(7)), (7, bytes(3)), (8, b'')]
     invalid += [(6, struct.pack('<II', 1, 0xffffffff)[:length]) for length in range(8)]
     for operation, payload in invalid:
         message = struct.pack('<II', operation, 0) + payload
@@ -209,3 +208,195 @@ def tunnel_cases(pair, code, globals_base, command, sram):
         assert empty.call(symbols['npu_tunnel_dispatch'], command, 10) == 0
         assert bytes(empty.cpu.mem_read(symbols['srv6_lengths'], 8)) == bytes(8)
     return 2 * (len(cases) + 4) + 1 + host_cases, len(invalid) + len(invalid_windows) + len(allocation_failures) + 2 + host_guards
+
+
+def tunnel_reassembly_cases(pair, code, globals_base, command):
+    cases = 0
+    guards = 0
+    for synchronous in (0, 1):
+        for order in ((0,), (1,), (0, 1), (1, 0), (0, 0), (1, 1),
+                      (0, 1, 0), (1, 0, 1), (0, 0, 1, 1), (0, 1, 0, 1)):
+            for available in (0, 1, 255):
+                stock, rebuilt = pair.make(status=synchronous)
+                stock.cpu.mem_write(globals_base, pair.stock_data)
+                stock.word(globals_base + 0xc04, code + 0x27ee)
+                rebuilt.call(pair.symbols['npu_mailbox_init'])
+                logs = ([], [])
+                queues = ([], [])
+                capacity = [available, available]
+                base = 0x1ec12000
+                packets = [0x20004000 + 0x1000 * index for index in range(len(order))]
+
+                def read(cpu, offset, size, index):
+                    assert size == 4
+                    if offset == 0x6c:
+                        value = (capacity[index] << 8) | len(queues[index])
+                    else:
+                        assert offset == 0xf0 and queues[index]
+                        value = queues[index].pop(0)
+                    logs[index].append(('read', base + offset, size, value))
+                    return value
+
+                def write(cpu, offset, size, value, index):
+                    assert size == 4 and offset in range(0x1e0, 0x1fc, 4)
+                    logs[index].append(('write', base + offset, size, value))
+
+                for index, trace in enumerate((stock, rebuilt)):
+                    trace.cpu.mmio_map(base, 0x1000, read, index, write, index)
+                    trace.cpu.mem_map(0x20004000, 0x4000)
+                    queues[index].extend(packet & 0x1fffffff for packet in packets)
+                for protocol, packet in zip(order, packets):
+                    offset = 14
+                    length = 160 + protocol * 20
+                    payload = bytearray(b'\xa5' * length)
+                    descriptor = (1 << (27 + protocol)) | (offset << 20) | (length - 32)
+                    struct.pack_into('<II', payload, 0, descriptor, 2 << 28)
+                    header = 32 + offset
+                    if protocol == 0:
+                        struct.pack_into('>H', payload, header + 6, 0x2000)
+                    else:
+                        payload[header + 6] = 44
+                        payload[header + 40] = 17
+                        struct.pack_into('>H', payload, header + 42, 1)
+                    for index, trace in enumerate((stock, rebuilt)):
+                        trace.cpu.mem_write(packet, bytes(payload))
+                        logs[index].clear()
+                    assert stock.call(code + 0x396, 7, command + 0x400, command + 0x404) == 0
+                    stock_length, stock_packet = struct.unpack('<II', stock.cpu.mem_read(command + 0x400, 8))
+                    assert (stock_length, stock_packet) == (length, packet)
+                    assert stock.call(code + 0x896, 7, stock_length, stock_packet, step_limit=30000) == 0
+                    assert rebuilt.call(pair.symbols['npu_tunnel_receive_step'], step_limit=30000) == 0
+                    assert logs[0] == logs[1]
+                    assert stock.cpu.mem_read(packet, length) == rebuilt.cpu.mem_read(packet, length)
+                    for pending in (0, 1):
+                        assert stock.cpu.mem_read(globals_base + 0x3780 + pending * 12, 12) == rebuilt.cpu.mem_read(
+                            pair.symbols['reassembly_pending'] + pending * 12, 12)
+                    cases += 1
+                expected_writes = []
+                message = struct.pack('<4I', 6, 0, 2, 0xffffffff)
+                rebuilt.cpu.mem_write(command, message)
+                pending_before = bytes(rebuilt.cpu.mem_read(pair.symbols['reassembly_pending'], 24))
+                rebuilt_packet_bytes = [bytes(rebuilt.cpu.mem_read(packet, 160 + protocol * 20))
+                                        for protocol, packet in zip(order, packets)]
+                for length in range(16):
+                    logs[1].clear()
+                    assert rebuilt.call(pair.symbols['npu_tunnel_dispatch'], command, length) == 0
+                    assert not logs[1]
+                    assert bytes(rebuilt.cpu.mem_read(pair.symbols['reassembly_pending'], 24)) == pending_before
+                    assert rebuilt_packet_bytes == [bytes(rebuilt.cpu.mem_read(packet, 160 + protocol * 20))
+                                                    for protocol, packet in zip(order, packets)]
+                    guards += 1
+                for protocol in (0, 1):
+                    if protocol not in order:
+                        continue
+                    length = 160 + protocol * 20
+                    packet = packets[len(order) - 1 - order[::-1].index(protocol)]
+                    if available:
+                        expected_writes += [('write', base + offset, 4, value) for offset, value in
+                                            ((0x1e4, length << 16), (0x1e8, 0xc2000007),
+                                             (0x1ec, 0), (0x1f0, 0), (0x1f4, 0), (0x1f8, 0),
+                                             (0x1e0, packet & 0x1fffffff))]
+                for trace, irq, log in zip((stock, rebuilt), (code + 0x2a3c, pair.symbols['npu_mailbox_interrupt']), logs):
+                    trace.cpu.mem_write(command, struct.pack('<4I', 6, 0, 2, 0xffffffff))
+                    trace.registers[trace.slot] = command
+                    trace.registers[trace.slot + 4] = 16
+                    trace.registers[trace.slot + 12] = 0x800 | synchronous
+                    trace.outbound_reads = 0
+                    trace.mmio.clear()
+                    log.clear()
+                    trace.call(irq, 8, step_limit=30000)
+                assert stock.mmio == rebuilt.mmio
+                assert logs[0] == logs[1]
+                assert [event for event in logs[0] if event[0] == 'write'] == expected_writes
+                assert stock.cpu.mem_read(globals_base + 0x3780, 24) == rebuilt.cpu.mem_read(
+                    pair.symbols['reassembly_pending'], 24) == bytes(24)
+                cases += 1
+                if not available:
+                    guards += 1
+                for trace, log, irq in zip((stock, rebuilt), logs, (code + 0x2a3c, pair.symbols['npu_mailbox_interrupt'])):
+                    trace.registers[trace.slot + 12] = 0x800 | synchronous
+                    trace.outbound_reads = 0
+                    trace.mmio.clear()
+                    log.clear()
+                    trace.call(irq, 8)
+                assert stock.mmio == rebuilt.mmio and not logs[0] and not logs[1]
+                cases += 1
+    for failure in ('empty', 'unaligned', 'outside', 'short_descriptor', 'overflow',
+                    'short_ipv4', 'short_ipv6', 'wrong_type', 'no_protocol',
+                    'ipv4_no_mf', 'ipv6_no_extension', 'ipv6_no_mf'):
+        for available in (0, 1):
+            stock, rebuilt = pair.make()
+            logs = ([], [])
+            packet = 0x20004000
+            length = 160
+            descriptor = (1 << 27) | (14 << 20) | (length - 32)
+            type_word = 2 << 28
+            if failure == 'unaligned':
+                packet += 1
+            elif failure == 'outside':
+                packet = 0x60004000
+            elif failure == 'short_descriptor':
+                packet = 0x3fffffe4
+            elif failure == 'overflow':
+                packet = 0x3fffffc0
+            elif failure == 'short_ipv4':
+                length = 65
+            elif failure == 'short_ipv6':
+                length = 93
+                descriptor = (1 << 28) | (14 << 20) | (length - 32)
+            elif failure == 'wrong_type':
+                type_word = 3 << 28
+            elif failure == 'no_protocol':
+                descriptor = (14 << 20) | (length - 32)
+            elif failure.startswith('ipv6_'):
+                descriptor = (1 << 28) | (14 << 20) | (length - 32)
+            descriptor = (descriptor & ~0xffff) | (length - 32)
+            raw_packet = packet & ~0x20000000
+
+            def read(cpu, offset, size, index):
+                assert size == 4
+                assert offset in (0x6c, 0xf0)
+                value = (available << 8) | (failure != 'empty') if offset == 0x6c else raw_packet
+                logs[index].append(('read', 0x1ec12000 + offset, size, value))
+                return value
+
+            def write(cpu, offset, size, value, index):
+                assert size == 4 and offset in range(0x1e0, 0x1fc, 4)
+                logs[index].append(('write', 0x1ec12000 + offset, size, value))
+
+            payload = bytearray(b'\xa5' * length)
+            struct.pack_into('<II', payload, 0, descriptor, type_word)
+            if length >= 66:
+                struct.pack_into('>H', payload, 52, 0 if failure == 'ipv4_no_mf' else 0x2000)
+            if length >= 94 and (descriptor & (1 << 28)):
+                payload[52] = 17 if failure == 'ipv6_no_extension' else 44
+                payload[86] = 17
+                struct.pack_into('>H', payload, 88, 0 if failure == 'ipv6_no_mf' else 1)
+            for index, trace in enumerate((stock, rebuilt)):
+                trace.cpu.mmio_map(0x1ec12000, 0x1000, read, index, write, index)
+                if failure not in ('empty', 'unaligned', 'outside', 'short_descriptor'):
+                    trace.cpu.mem_map(packet & ~0xfff, 0x1000)
+                    trace.cpu.mem_write(packet, bytes(payload[:min(length, 0x40000000 - packet)]))
+            rebuilt_result = rebuilt.call(pair.symbols['npu_tunnel_receive_step'])
+            assert rebuilt.cpu.mem_read(pair.symbols['reassembly_pending'], 24) == bytes(24)
+            if failure == 'empty':
+                assert stock.call(code + 0x396, 7, command + 0x400, command + 0x404) == 0xffffffff
+                assert logs[0] == logs[1] and rebuilt_result == 0xffffffff
+                cases += 1
+            elif failure in ('unaligned', 'outside', 'short_descriptor', 'overflow'):
+                assert rebuilt_result == 0xffffffff
+                assert logs[1] == [('read', 0x1ec1206c, 4, available << 8 | 1),
+                                   ('read', 0x1ec120f0, 4, raw_packet)]
+            elif failure.startswith('short_'):
+                assert rebuilt_result == (0 if available else 0xffffffff)
+                assert rebuilt.cpu.mem_read(packet, length) == payload
+                assert len([event for event in logs[1] if event[0] == 'write']) == (7 if available else 0)
+            else:
+                assert stock.call(code + 0x396, 7, command + 0x400, command + 0x404) == 0
+                assert stock.call(code + 0x896, 7, length, packet) == 0xffffffff
+                stock_result = stock.call(code + 0x648, 7, length, packet)
+                assert rebuilt_result == stock_result and logs[0] == logs[1]
+                assert stock.cpu.mem_read(packet, length) == rebuilt.cpu.mem_read(packet, length)
+                cases += 1
+            guards += 1
+    return cases, guards

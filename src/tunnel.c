@@ -11,6 +11,11 @@
 #define BRIDGE_DIAG_CONTROL 0x1ec12370u
 #define BRIDGE_CHANNELS 8u
 #define UART_POLL_LIMIT 4096u
+#define BRIDGE_RX_STATUS 0x1ec1206cu
+#define BRIDGE_RX_FIFO 0x1ec120f0u
+#define BRIDGE_TX_COMMAND 0x1ec121e0u
+#define PACKET_START 0x20000000u
+#define PACKET_END 0x40000000u
 
 _Static_assert(TABLE_OFFSET + (HEADER_ROWS + SRV6_ROWS) * ROW_BYTES <= NPU_TUNNEL_REGION_BYTES,
                "Tunnel headers exceed SRAM region");
@@ -20,6 +25,12 @@ static volatile uint32_t fragment_mtu[FRAGMENT_PORTS];
 static volatile uint32_t map_info_base;
 static volatile uint8_t srv6_lengths[SRV6_ROWS];
 static volatile uint8_t local_ipv6[16];
+static volatile struct {
+    uint32_t offset;
+    uint32_t length;
+    uint32_t packet;
+} reassembly_pending[2];
+static uint32_t bridge_rx_count;
 
 void npu_tunnel_init(void)
 {
@@ -88,6 +99,94 @@ static uint16_t bridge_diagnostics(void)
     return 1u;
 }
 
+static int bridge_release(uint32_t length, uint32_t packet)
+{
+    if ((npu_mmio_read32(BRIDGE_RX_STATUS) & 0xff00u) == 0u)
+        return -1;
+    npu_mmio_write32(BRIDGE_TX_COMMAND + 4u, length << 16u);
+    npu_mmio_write32(BRIDGE_TX_COMMAND + 8u, 0xc2000007u);
+    npu_mmio_write32(BRIDGE_TX_COMMAND + 12u, 0u);
+    npu_mmio_write32(BRIDGE_TX_COMMAND + 16u, 0u);
+    npu_mmio_write32(BRIDGE_TX_COMMAND + 20u, 0u);
+    npu_mmio_write32(BRIDGE_TX_COMMAND + 24u, 0u);
+    npu_mmio_write32(BRIDGE_TX_COMMAND, packet & 0x1fffffffu);
+    return 0;
+}
+
+static uint16_t release_reassembly(void)
+{
+    for (uint32_t remaining = 2u; remaining != 0u; --remaining) {
+        uint32_t index = remaining - 1u;
+        if (reassembly_pending[index].packet == 0u)
+            continue;
+        bridge_release(reassembly_pending[index].length, reassembly_pending[index].packet);
+        reassembly_pending[index].packet = 0u;
+        reassembly_pending[index].length = 0u;
+        reassembly_pending[index].offset = 0u;
+    }
+    return 1u;
+}
+
+static int reassembly_first(uint32_t length, uint32_t packet)
+{
+    uint32_t descriptor = npu_mmio_read32(packet);
+    uint32_t type = (npu_mmio_read32(packet + 4u) >> 28u) & 7u;
+    if (type != 2u)
+        return -1;
+    uint32_t offset = (descriptor >> 20u) & 0x7fu;
+    uint32_t header = packet + 32u + offset;
+    uint32_t minimum = (descriptor & (1u << 27u)) != 0u ? 20u : 48u;
+    if (length < 32u + offset + minimum)
+        return -1;
+    uint32_t index;
+    if ((descriptor & (1u << 27u)) != 0u) {
+        npu_mmio_write32(packet, 0x2270u);
+        uint16_t fragment = npu_mmio_read16(header + 6u);
+        if ((fragment & 0x20u) == 0u)
+            return -1;
+        index = 1u;
+        if (reassembly_pending[index].packet != 0u)
+            bridge_release(reassembly_pending[index].length, reassembly_pending[index].packet);
+        reassembly_pending[index].packet = packet;
+        reassembly_pending[index].length = length;
+        reassembly_pending[index].offset = offset;
+        npu_mmio_write16(header + 6u, fragment & 0xffdfu);
+    } else if ((descriptor & (1u << 28u)) != 0u) {
+        npu_mmio_write32(packet, 0x270u);
+        if (npu_mmio_read8(header + 6u) != 44u ||
+            (npu_mmio_read16(header + 42u) & 0x100u) == 0u)
+            return -1;
+        index = 0u;
+        if (reassembly_pending[index].packet != 0u)
+            bridge_release(reassembly_pending[index].length, reassembly_pending[index].packet);
+        reassembly_pending[index].packet = packet;
+        reassembly_pending[index].length = length;
+        reassembly_pending[index].offset = offset;
+        npu_mmio_write8(header + 6u, npu_mmio_read8(header + 40u));
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+int npu_tunnel_receive_step(void)
+{
+    if (bridge_rx_count == 0u)
+        bridge_rx_count = npu_mmio_read32(BRIDGE_RX_STATUS) & 0xffu;
+    if (bridge_rx_count == 0u)
+        return -1;
+    uint32_t packet = npu_mmio_read32(BRIDGE_RX_FIFO) | PACKET_START;
+    --bridge_rx_count;
+    if ((packet & 3u) != 0u || packet < PACKET_START || packet > PACKET_END - 32u)
+        return -1;
+    uint32_t length = (npu_mmio_read32(packet) & 0xffffu) + 32u;
+    if (length > PACKET_END - packet)
+        return -1;
+    if (reassembly_first(length, packet) == 0)
+        return 0;
+    return bridge_release(length, packet);
+}
+
 uint16_t npu_tunnel_dispatch(uint32_t parameter, uint16_t length)
 {
     if (parameter < COMMAND_BASE || parameter >= 2u * COMMAND_BASE ||
@@ -138,6 +237,8 @@ uint16_t npu_tunnel_dispatch(uint32_t parameter, uint16_t length)
             npu_mmio_write32(BRIDGE_DIAG_CONTROL, 1u);
             return 1u;
         }
+        if (index == 2u)
+            return release_reassembly();
         return index == 0u ? bridge_diagnostics() : index > 2u;
     case 7u:
         if (length < 12u)
