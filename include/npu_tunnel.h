@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #define NPU_TUNNEL_REGION_BYTES 0x13fffu
+#define NPU_TUNNEL_RETRY 1
 
 struct npu_tunnel_segment {
     uint32_t packet;
