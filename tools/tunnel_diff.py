@@ -31,6 +31,19 @@ def tunnel_cases(pair, code, globals_base, command, sram):
     fields = ((0xb28, 'vxlan_mtu', 4), (0, 'fragment_mtu', 16), (0x379c, 'map_info_base', 4),
               (0x3778, 'srv6_lengths', 8), (0xba0, 'local_ipv6', 16))
     table_bytes = 28 * 128
+    dma_addresses = (command, 0x80000000, 0x80000004, 0x81234004, 0xc1234004,
+                     0xbffffff0, 0xfffffffc)
+    stock_pages = set()
+    rebuilt_pages = {command}
+    for dma in dma_addresses[1:]:
+        stock_page = dma & ~0xfff
+        if stock_page not in stock_pages:
+            stock.cpu.mem_map(stock_page, 0x1000)
+            stock_pages.add(stock_page)
+        alias_page = (command | (dma & (command - 1))) & ~0xfff
+        if alias_page not in rebuilt_pages:
+            rebuilt.cpu.mem_map(alias_page, 0x1000)
+            rebuilt_pages.add(alias_page)
     guard = bytes([0xa5]) * (table_bytes + 2)
     for trace in (stock, rebuilt):
         trace.cpu.mem_write(table - 1, guard)
@@ -40,17 +53,20 @@ def tunnel_cases(pair, code, globals_base, command, sram):
         for offset, symbol, width in fields:
             assert stock.cpu.mem_read(globals_base + offset, width) == rebuilt.cpu.mem_read(symbols[symbol], width), symbol
 
-    def invoke(operation, payload, sync, step_limit=15000):
+    def invoke(operation, payload, sync, step_limit=15000, dma=command, length=None):
         message = struct.pack('<II', operation, 0x13572468) + payload
+        if length is not None:
+            message = message[:length]
         for trace, irq in ((stock, code + 0x2a3c), (rebuilt, symbols['npu_mailbox_interrupt'])):
-            trace.cpu.mem_write(command, message)
-            trace.registers[trace.slot] = command
+            address = dma if trace is stock else command | (dma & (command - 1))
+            trace.cpu.mem_write(address, message)
+            trace.registers[trace.slot] = dma
             trace.registers[trace.slot + 4] = len(message)
             trace.registers[trace.slot + 12] = 0x800 | sync
             trace.outbound_reads = 0
             trace.mmio.clear()
             trace.call(irq, 8, step_limit=step_limit)
-            assert trace.cpu.mem_read(command, len(message)) == message
+            assert trace.cpu.mem_read(address, len(message)) == message
         assert [event for event in stock.mmio if event[1] < 0x100] == [
             event for event in rebuilt.mmio if event[1] < 0x100], (operation, sync)
         compare()
@@ -146,6 +162,39 @@ def tunnel_cases(pair, code, globals_base, command, sram):
     for address, length in invalid_windows:
         assert rebuilt.call(symbols['npu_tunnel_dispatch'], address, length) == 0
         compare()
+    stop_after = None
+    for log in (rebuilt_reads, output, polls):
+        log.clear()
+    host_cases = 0
+    for sync in (0, 1):
+        for dma in dma_addresses[1:-1]:
+            invoke(6, struct.pack('<II', 1, 0xffffffff), sync, dma=dma)
+            assert stock_writes == rebuilt_writes == [(0x370, 4, 1)]
+            stock_writes.clear()
+            rebuilt_writes.clear()
+            host_cases += 1
+        for dma in dma_addresses[1:-2]:
+            invoke(6, struct.pack('<II', 0, 0xffffffff), sync, step_limit=300000, dma=dma)
+            assert stock_reads == rebuilt_reads == [offset for _, offset in diagnostic]
+            assert output == expected
+            for log in (stock_reads, rebuilt_reads, output, polls):
+                log.clear()
+            host_cases += 1
+        for dma in (0xbffffffc, 0xfffffffc):
+            invoke(1, b'', sync, dma=dma, length=4)
+            host_cases += 1
+    host_guards = 0
+    for dma, length in ((0x80000001, 16), (0x81234005, 16), (0xbffffff4, 16),
+                        (0xfffffff4, 16), (0xfffffffc, 8), (0x81234004, 3)):
+        rebuilt.registers[rebuilt.slot] = dma
+        rebuilt.registers[rebuilt.slot + 4] = length
+        rebuilt.registers[rebuilt.slot + 12] = 0x801
+        rebuilt.word((command | (dma & (command - 1))) & ~3, 6)
+        rebuilt.mmio.clear()
+        rebuilt.call(symbols['npu_mailbox_interrupt'], 8)
+        assert rebuilt.registers[rebuilt.slot + 12] == 0x803
+        assert not rebuilt_reads and not rebuilt_writes and not output and not polls
+        host_guards += 1
     allocation_failures = (('sram_used', 0x78000), ('sram_used', 0x78000 - 0x13fff),
                            ('sram_record_count', 100), ('wifi_pool_base', 0), (None, 0))
     for symbol, value in allocation_failures:
@@ -159,4 +208,4 @@ def tunnel_cases(pair, code, globals_base, command, sram):
         empty.cpu.mem_write(command, struct.pack('<II2B', 3, 0, 2, 0))
         assert empty.call(symbols['npu_tunnel_dispatch'], command, 10) == 0
         assert bytes(empty.cpu.mem_read(symbols['srv6_lengths'], 8)) == bytes(8)
-    return 2 * (len(cases) + 4) + 1, len(invalid) + len(invalid_windows) + len(allocation_failures) + 2
+    return 2 * (len(cases) + 4) + 1 + host_cases, len(invalid) + len(invalid_windows) + len(allocation_failures) + 2 + host_guards

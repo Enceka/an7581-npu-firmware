@@ -174,8 +174,10 @@ class FirmwarePair:
             rebuilt.cpu.mem_write(address, data)
         return stock, rebuilt
 
-    def slot(self, hart, source, status, installed, stuck_ack=0):
+    def slot(self, hart, source, status, installed, stuck_ack=0, parameter=0x80000000):
         stock, rebuilt = self.make(hart, status, stuck_ack)
+        for trace in (stock, rebuilt):
+            trace.registers[trace.slot] = parameter
         command = (status >> 11) & 15
         if installed:
             stock.word(STOCK_GP - 0x758 + 4 * (20 * hart + 12 + command), CALLBACK)
@@ -184,6 +186,7 @@ class FirmwarePair:
         rebuilt.call(self.symbols['npu_mailbox_interrupt'], source)
         assert stock.mmio == rebuilt.mmio, (hart, source, hex(status), stock.mmio, rebuilt.mmio)
         assert stock.callbacks == rebuilt.callbacks, (stock.callbacks, rebuilt.callbacks)
+        assert all(arguments[0] == parameter for arguments in rebuilt.callbacks)
         if source == hart + 8:
             assert stock.mmio and stock.mmio[0] == ('write', 0, 1 << hart)
             assert bool(stock.callbacks) == (installed and not stuck_ack and not status & 0x20)
@@ -225,11 +228,15 @@ class FirmwarePair:
         assert stock_result == rebuilt_result, (function_type, function_id, stock_result, rebuilt_result)
         assert [values[0] for values in stock.callbacks] == [values[1] for values in rebuilt.callbacks]
 
-    def shared_interrupt(self, synchronous):
+    def shared_interrupt(self, synchronous, parameter=0x80000000):
         stock, rebuilt = self.make(status=int(synchronous))
+        alias = COMMAND | (parameter & (COMMAND - 1))
         for trace in (stock, rebuilt):
-            trace.word(COMMAND, 0x11)
-            trace.word(COMMAND + 4, 3)
+            if alias & ~0xfff != COMMAND:
+                trace.cpu.mem_map(alias & ~0xfff, 0x1000)
+            trace.word(alias, 0x11)
+            trace.word(alias + 4, 3)
+            trace.registers[trace.slot] = parameter
         stock.word(STOCK_GP - 0x728, CODE + 0x2804)
         stock.word(GLOBAL + 0x108 + 3 * 4, CALLBACK)
         rebuilt.call(self.symbols['npu_mailbox_init'])
@@ -239,7 +246,7 @@ class FirmwarePair:
         rebuilt.call(self.symbols['npu_mailbox_interrupt'], 8)
         assert stock.mmio == rebuilt.mmio, (stock.mmio, rebuilt.mmio)
         assert len(stock.callbacks) == len(rebuilt.callbacks) == 1
-        assert stock.callbacks[0][0] == rebuilt.callbacks[0][1] == COMMAND
+        assert stock.callbacks[0][0] == rebuilt.callbacks[0][1] == alias
 
     def notify(self, hart, ack_on, semaphore_granted=True):
         stock, rebuilt = self.make(hart=hart, ack_on=ack_on)
@@ -2065,6 +2072,13 @@ def main():
     counts['hart7_mailbox_irq'] = 1
     counts['uart_boot_sequence'] = pair.uart_boot_sequence()
     counts['console_transmit'] = pair.console_transmit()
+    for hart, command, synchronous, parameter in itertools.product(
+            range(8), range(8), (0, 1), (0x81234004, 0xc1234004)):
+        pair.slot(hart, hart + 8, (command << 11) | synchronous, True, parameter=parameter)
+    counts['raw_slot_dma_callbacks'] = 8 * 8 * 2 * 2
+    for synchronous, parameter in itertools.product((0, 1), (0x81234004, 0xc1234004)):
+        pair.shared_interrupt(synchronous, parameter)
+    counts['shared_slot_dma_alias'] = 4
     for hart, command, synchronous in itertools.product(range(8), range(8), (0, 1)):
         pair.registered_buffer(hart, command, synchronous)
     counts['registered_buffer'] = 8 * 8 * 2

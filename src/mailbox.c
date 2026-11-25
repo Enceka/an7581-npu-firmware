@@ -1921,6 +1921,12 @@ static uint16_t dispatch_shared_slot(uint32_t parameter, uint16_t length)
     return (uint16_t)npu_mbox_dispatch_shared(parameter, length, 0);
 }
 
+static uint16_t dispatch_tunnel_slot(uint32_t parameter, uint16_t length)
+{
+    uint32_t offset = parameter & (NPU_COMMAND_WINDOW - 1u);
+    return npu_tunnel_dispatch(NPU_COMMAND_WINDOW | offset, length);
+}
+
 static bool wifi_rx_ba_set_window(uintptr_t ba, uint32_t tid, uint32_t selector,
                                   uint32_t window, uint32_t last)
 {
@@ -2220,7 +2226,7 @@ void npu_mailbox_init(void)
     npu_mmio_write32(NPU_MAILBOX_BASE + 4u, 0x100u);
     npu_mbox_register_slot(0u, 0u, dispatch_shared_slot);
     npu_tunnel_init();
-    npu_mbox_register_slot(0u, 1u, npu_tunnel_dispatch);
+    npu_mbox_register_slot(0u, 1u, dispatch_tunnel_slot);
     npu_mbox_register(1u, NPU_WIFI_PCIE_ADDRESS_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_DESC_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_INIT_DONE_ID, wifi_config_handler);
