@@ -22,6 +22,11 @@ struct npu_wifi_message_state {
     uint32_t ba_node_address;
     uint32_t pcie_port_type;
     uint32_t pcie_rx_csr[2];
+    struct {
+        uint32_t parameter;
+        uint32_t words[6];
+        uint32_t ready;
+    } hwnat;
 };
 
 struct npu_mailbox_snapshot {

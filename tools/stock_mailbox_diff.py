@@ -363,6 +363,63 @@ class FirmwarePair:
         assert trace.cpu.mem_read(TIMER + 0x104, 4) == struct.pack('<I', 250000)
         assert trace.cpu.mem_read(TDMA + 0x204, 4) == struct.pack('<I', 0x71 if tdma else 0)
 
+    def wifi_hwnat_init(self, synchronous):
+        stock, rebuilt = self.make(status=int(synchronous))
+        stock.cpu.mem_write(GLOBAL, self.stock_data)
+        assert struct.unpack_from('<I', self.stock_data, 0x108 + 30 * 4)[0] == CODE + 0xa506
+        stock.word(STOCK_GP - 0x728, CODE + 0x2804)
+        rebuilt.call(self.symbols['npu_mailbox_init'])
+        state = rebuilt.call(self.symbols['npu_wifi_state']) + 8 * 4
+        stock_fields = [GLOBAL + 0xb40, *(GLOBAL + 0x26d0 + 4 * index for index in range(6)), GLOBAL + 0x37dc]
+        rebuilt_fields = [state + 4 * index for index in range(8)]
+        traces = (stock, rebuilt)
+        records = ([], [])
+        fields = (stock_fields, rebuilt_fields)
+
+        def record(cpu, access, address, width, value, context):
+            addresses, changes = context
+            if address in addresses:
+                assert width == 4
+                changes.append((addresses.index(address), value))
+
+        def values(trace, addresses):
+            return [int.from_bytes(trace.cpu.mem_read(address, 4), 'little') for address in addresses]
+
+        expected = [0xffffffff, *([0] * 7)]
+        for trace, addresses, changes in zip(traces, fields, records):
+            assert values(trace, addresses) == expected
+            trace.cpu.hook_add(UC_HOOK_MEM_WRITE, record, (addresses, changes),
+                               begin=min(addresses), end=max(addresses) + 3)
+        parameters = (0xffffffff, 0, 0xfffffffe, 0xffffffff, 0x80000000)
+        for index, parameter in enumerate(parameters):
+            payload = [(0x95837efb * (index + pos + 1)) & 0xffffffff for pos in range(6)]
+            message = struct.pack('<10I', (0x10, 0x11, 0x1f)[index % 3], 30, *payload, 0xdeadbeef, parameter)
+            if index % 2:
+                message = message.ljust(0x1250, b'\xa5')
+            expected_writes = [(0, parameter)]
+            if parameter != 0xffffffff:
+                expected_writes += list(enumerate(payload, 1)) + [(7, 1)]
+            for number, value in expected_writes:
+                expected[number] = value
+            for trace, addresses, changes, irq in zip(traces, fields, records,
+                                                      (CODE + 0x2a3c, self.symbols['npu_mailbox_interrupt'])):
+                trace.cpu.mem_write(COMMAND, message)
+                trace.registers[trace.slot + 4] = len(message)
+                trace.registers[trace.slot + 12] = int(synchronous)
+                trace.outbound_reads = 0
+                trace.mmio.clear()
+                changes.clear()
+                trace.call(irq, 8)
+                assert changes == expected_writes and values(trace, addresses) == expected
+                assert trace.cpu.mem_read(COMMAND, len(message)) == message
+            assert stock.mmio == rebuilt.mmio
+
+        for length in (8, 32, 36, 39):
+            records[1].clear()
+            assert rebuilt.call(self.symbols['npu_mbox_dispatch_shared'], 0x80000000, length, 0) == 0
+            assert not records[1] and values(rebuilt, rebuilt_fields) == expected
+        return len(parameters), 4
+
     def wifi_setter(self, header, function_id, payload, synchronous):
         stock, rebuilt = self.make(status=int(synchronous))
         stock.cpu.mem_write(GLOBAL, self.stock_data)
@@ -1667,6 +1724,8 @@ def main():
         return
     counts = {'slot': 0, 'shared': 0, 'notify': 0, 'wifi_setter': 0, 'wifi_counter': 0, 'wifi_rx_rings': 0}
     counts['tunnel_slot'], tunnel_guards = tunnel_cases(pair, CODE, GLOBAL, COMMAND, SRAM)
+    hwnat_results = [pair.wifi_hwnat_init(sync) for sync in (False, True)]
+    counts['wifi_hwnat_init'] = sum(result[0] for result in hwnat_results)
     timer_cases = tuple(itertools.product((0, 7, 0x100, 0x107, 0x203, 0x307),
                                           (0, 0x20, 0x2000000, 0xFFEFFFFF)))
     for case in timer_cases:
@@ -1858,6 +1917,7 @@ def main():
     pair.host_rx_dma_timeout()
     result = {'passed': True, 'cases': counts, 'unicorn': __version__, 'stock_sha256': STOCK_DIGESTS['firmware'],
               'rebuild_only_cases': {'tunnel_slot_guards': tunnel_guards,
+                                     'wifi_hwnat_truncation': sum(result[1] for result in hwnat_results),
                                      'wifi_rx_pool_exhaustion_and_lock': len(ring_safety_cases),
                                      'wifi_rx_single_guard_and_retry': 8,
                                      'wifi_rx_direct_dma_stall_and_release_retry': 16,

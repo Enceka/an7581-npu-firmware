@@ -35,6 +35,7 @@
 #define NPU_WIFI_FAST_FLAG_ID 17u
 #define NPU_WIFI_BAND0_ON_CPU_ID 18u
 #define NPU_WIFI_RATE_LIMIT_ID 29u
+#define NPU_WIFI_HWNAT_INIT_ID 30u
 #define NPU_WIFI_PCIE_START 0x20000000u
 #define NPU_WIFI_PCIE_END 0x28000000u
 #define NPU_WIFI_RX_CPU_INDEX_OFFSET 8u
@@ -2102,6 +2103,20 @@ static uint32_t wifi_config_handler(uint32_t function_id, uint32_t command_addre
         wifi_rx_rate_limit[selector][tid] = npu_mmio_read32(command_address + 16u);
         return 1u;
     }
+    case NPU_WIFI_HWNAT_INIT_ID: {
+        if (length < 40u)
+            return 0u;
+        volatile struct npu_wifi_message_state *state = &wifi_state;
+        uint32_t parameter = npu_mmio_read32(command_address + 36u);
+        state->hwnat.parameter = parameter;
+        if (parameter == UINT32_MAX)
+            return 0u;
+        for (uint32_t word = 0u; word < 6u; ++word)
+            state->hwnat.words[word] = npu_mmio_read32(command_address + 8u + word * 4u);
+        npu_io_fence();
+        state->hwnat.ready = 1u;
+        return 1u;
+    }
     default:
         return 0u;
     }
@@ -2161,6 +2176,9 @@ void npu_mailbox_init(void)
     npu_mbox_register(1u, NPU_WIFI_FAST_FLAG_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_BAND0_ON_CPU_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_RATE_LIMIT_ID, wifi_config_handler);
+    if (!wifi_state.hwnat.ready)
+        wifi_state.hwnat.parameter = UINT32_MAX;
+    npu_mbox_register(1u, NPU_WIFI_HWNAT_INIT_ID, wifi_config_handler);
     npu_mbox_register(3u, NPU_WIFI_DBG_COUNTER_ID, wifi_debug_counter_handler);
     npu_mbox_register(3u, NPU_WIFI_WCID_DBG_COUNTER_ID, wifi_debug_counter_handler);
     npu_mbox_register(3u, NPU_WIFI_RXDESC_BASE_ID, wifi_rxdesc_base_handler);
