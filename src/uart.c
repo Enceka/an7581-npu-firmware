@@ -21,11 +21,18 @@ void npu_uart_init(void)
     npu_mmio_write32(NPU_UART_LINE_CONTROL, 3u);
 }
 
+int npu_uart_try_putc(char value)
+{
+    if ((npu_mmio_read32(NPU_UART_STATUS) & (1u << 5)) == 0u)
+        return 0;
+    npu_mmio_write32(NPU_UART_DATA, (uint32_t)(uint8_t)value);
+    return 1;
+}
+
 void npu_uart_putc(char value)
 {
-    while ((npu_mmio_read32(NPU_UART_STATUS) & (1u << 5)) == 0u)
+    while (!npu_uart_try_putc(value))
         ;
-    npu_mmio_write32(NPU_UART_DATA, (uint32_t)(uint8_t)value);
 }
 
 void npu_uart_puts(const char *value)
