@@ -8,6 +8,7 @@
 #define SRV6_ROWS 8u
 #define FRAGMENT_PORTS 4u
 #define BRIDGE_DIAG_BASE 0x1ec12290u
+#define BRIDGE_DIAG_CONTROL 0x1ec12370u
 #define BRIDGE_CHANNELS 8u
 #define UART_POLL_LIMIT 4096u
 
@@ -133,6 +134,10 @@ uint16_t npu_tunnel_dispatch(uint32_t parameter, uint16_t length)
         if (length < 16u)
             return 0u;
         index = npu_mmio_read32(parameter + 8u);
+        if (index == 1u) {
+            npu_mmio_write32(BRIDGE_DIAG_CONTROL, 1u);
+            return 1u;
+        }
         return index == 0u ? bridge_diagnostics() : index > 2u;
     case 7u:
         if (length < 12u)

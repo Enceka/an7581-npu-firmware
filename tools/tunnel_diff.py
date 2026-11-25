@@ -1,7 +1,7 @@
 import struct
 
 
-def bridge_fixture(trace):
+def bridge_fixture(trace, writes):
     base = 0x1ec12000
     reads = []
 
@@ -11,7 +11,8 @@ def bridge_fixture(trace):
         return 0xba987654 ^ offset
 
     def write(cpu, offset, size, value, _):
-        raise AssertionError(('bridge diagnostic write', offset, value))
+        assert offset == 0x370 and size == 4 and value == 1, (offset, size, value)
+        writes.append((offset, size, value))
 
     trace.cpu.mmio_map(base, 0x1000, read, None, write, None)
     return reads
@@ -63,8 +64,10 @@ def tunnel_cases(pair, code, globals_base, command, sram):
     cases += [(5, struct.pack('<B3xI', index, 9000 + index)) for index in range(4)]
     cases += [(7, struct.pack('<I', 0x34567000))]
     cases += [(6, struct.pack('<II', selector, 0xfeedface)) for selector in (3, 0x100, 0xffffffff)]
-    stock_reads = bridge_fixture(stock)
-    rebuilt_reads = bridge_fixture(rebuilt)
+    stock_writes = []
+    rebuilt_writes = []
+    stock_reads = bridge_fixture(stock, stock_writes)
+    rebuilt_reads = bridge_fixture(rebuilt, rebuilt_writes)
     output = bytearray()
     polls = []
     stop_after = None
@@ -90,11 +93,18 @@ def tunnel_cases(pair, code, globals_base, command, sram):
         for operation, payload in cases:
             invoke(operation, payload, sync)
         assert not stock_reads and not rebuilt_reads and not output and not polls
+        assert not stock_writes and not rebuilt_writes
         invoke(6, struct.pack('<II', 0, 0xdeadbeef), sync, step_limit=300000)
         assert stock_reads == rebuilt_reads == [offset for _, offset in diagnostic]
         assert output == expected and len(polls) == len(expected)
         for log in (stock_reads, rebuilt_reads, output, polls):
             log.clear()
+        for argument in (0, 0xfeedface, 0xffffffff):
+            invoke(6, struct.pack('<II', 1, argument), sync)
+            assert stock_writes == rebuilt_writes == [(0x370, 4, 1)]
+            assert not stock_reads and not rebuilt_reads and not output and not polls
+            stock_writes.clear()
+            rebuilt_writes.clear()
     assert rebuilt.call(symbols['npu_tunnel_table_alloc']) == region
     assert stock.cpu.mem_read(table - 1, 1) == stock.cpu.mem_read(table + table_bytes, 1) == b'\xa5'
     compare()
@@ -102,14 +112,16 @@ def tunnel_cases(pair, code, globals_base, command, sram):
     invalid = [(0, bytes(50)), (0, bytes([20]) + sample[:50]), (2, bytes(3)),
                (3, bytes([0, 129]) + sample + b'x'), (3, bytes([7, 128]) + sample[:-1]),
                (3, b'\x00'), (4, bytes(15)), (5, struct.pack('<B3xI', 4, 9000)),
-               (5, bytes(7)), (6, bytes(7)), (6, struct.pack('<II', 1, 0)),
+               (5, bytes(7)), (6, bytes(7)),
                (6, struct.pack('<II', 2, 0)), (7, bytes(3)), (8, b'')]
+    invalid += [(6, struct.pack('<II', 1, 0xffffffff)[:length]) for length in range(8)]
     for operation, payload in invalid:
         message = struct.pack('<II', operation, 0) + payload
         rebuilt.cpu.mem_write(command, message)
         assert rebuilt.call(symbols['npu_tunnel_dispatch'], command, len(message)) == 0
         compare()
     assert not rebuilt_reads and not output and not polls
+    assert not stock_writes and not rebuilt_writes
     stop_after = expected.index(b'\n') + 1
     rebuilt.cpu.mem_write(command, struct.pack('<4I', 6, 0, 0, 0xffffffff))
     assert rebuilt.call(symbols['npu_tunnel_dispatch'], command, 16, step_limit=150000) == 0
@@ -134,4 +146,4 @@ def tunnel_cases(pair, code, globals_base, command, sram):
         empty.cpu.mem_write(command, struct.pack('<II2B', 3, 0, 2, 0))
         assert empty.call(symbols['npu_tunnel_dispatch'], command, 10) == 0
         assert bytes(empty.cpu.mem_read(symbols['srv6_lengths'], 8)) == bytes(8)
-    return 2 * (len(cases) + 1) + 1, len(invalid) + len(invalid_windows) + len(allocation_failures) + 1
+    return 2 * (len(cases) + 4) + 1, len(invalid) + len(invalid_windows) + len(allocation_failures) + 1
