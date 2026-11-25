@@ -82,7 +82,26 @@ static int host_rx_copy(uint32_t source, uint32_t destination, uint32_t length)
     return NPU_WIFI_HOST_RX_DMA_TIMEOUT;
 }
 
-int npu_wifi_host_rx_check_group(uint32_t queue, uint32_t count)
+static int host_rx_wait_slot(uint32_t base, uint32_t index, uintptr_t producer_register,
+                             uint32_t producer, uint16_t remaining)
+{
+    uint32_t lookahead = (index + 2u) % HOST_RX_RING_COUNT;
+    for (;;) {
+        if ((npu_mmio_read32(base + lookahead * HOST_RX_DESC_SIZE) & HOST_RX_DONE) != 0u) {
+            if (index == producer) {
+                npu_mmio_write32(producer_register, (producer + HOST_RX_RING_COUNT - 1u) % HOST_RX_RING_COUNT);
+                npu_mmio_write32(producer_register, producer);
+            }
+        } else if ((npu_mmio_read32(base + index * HOST_RX_DESC_SIZE) & HOST_RX_DONE) == 0u) {
+            return 0;
+        }
+        if (remaining == 0u)
+            return -1;
+        --remaining;
+    }
+}
+
+int npu_wifi_host_rx_check_group_retries(uint32_t queue, uint32_t count, uint16_t retries)
 {
     if (queue > 1u || count == 0u || count > HOST_RX_RING_COUNT - 2u || npu_wifi_host_rx_import() != 0)
         return -1;
@@ -95,23 +114,21 @@ int npu_wifi_host_rx_check_group(uint32_t queue, uint32_t count)
     uint32_t base = host_rx_base[queue];
     for (uint32_t offset = 0u; offset < count; ++offset) {
         uint32_t index = (producer + offset) % HOST_RX_RING_COUNT;
-        uint32_t lookahead = (index + 2u) % HOST_RX_RING_COUNT;
-        if ((npu_mmio_read32(base + lookahead * HOST_RX_DESC_SIZE) & HOST_RX_DONE) != 0u) {
-            if (offset == 0u) {
-                npu_mmio_write32(producer_register, (producer + HOST_RX_RING_COUNT - 1u) % HOST_RX_RING_COUNT);
-                npu_mmio_write32(producer_register, producer);
-            }
-            return -1;
-        }
         uintptr_t slot = base + index * HOST_RX_DESC_SIZE;
-        if ((npu_mmio_read32(slot) & HOST_RX_DONE) != 0u ||
+        if (host_rx_wait_slot(base, index, producer_register, producer, retries) != 0 ||
             npu_mmio_read32(slot + HOST_RX_DESC_BUFFER) == 0u)
             return -1;
     }
     return 0;
 }
 
-int npu_wifi_host_rx_submit(uint32_t queue, const struct npu_wifi_host_rx_fragment *fragment)
+int npu_wifi_host_rx_check_group(uint32_t queue, uint32_t count)
+{
+    return npu_wifi_host_rx_check_group_retries(queue, count, 0u);
+}
+
+int npu_wifi_host_rx_submit_retries(uint32_t queue, const struct npu_wifi_host_rx_fragment *fragment,
+                                    uint16_t retries)
 {
     if (queue > 1u || fragment == 0 || fragment->length == 0u ||
         fragment->length > HOST_RX_BUFFER_LENGTH ||
@@ -125,13 +142,7 @@ int npu_wifi_host_rx_submit(uint32_t queue, const struct npu_wifi_host_rx_fragme
         return -1;
     uint32_t base = host_rx_base[queue];
     uintptr_t descriptor = base + producer * HOST_RX_DESC_SIZE;
-    uint32_t lookahead = (producer + 2u) % HOST_RX_RING_COUNT;
-    if ((npu_mmio_read32(base + lookahead * HOST_RX_DESC_SIZE) & HOST_RX_DONE) != 0u) {
-        npu_mmio_write32(producer_register, (producer + HOST_RX_RING_COUNT - 1u) % HOST_RX_RING_COUNT);
-        npu_mmio_write32(producer_register, producer);
-        return -1;
-    }
-    if ((npu_mmio_read32(descriptor) & HOST_RX_DONE) != 0u)
+    if (host_rx_wait_slot(base, producer, producer_register, producer, retries) != 0)
         return -1;
 
     uint32_t copy_length = fragment->total_length <= HOST_RX_SINGLE_DMA_LENGTH ?
@@ -151,4 +162,9 @@ int npu_wifi_host_rx_submit(uint32_t queue, const struct npu_wifi_host_rx_fragme
     npu_io_fence();
     npu_mmio_write32(producer_register, (producer + 1u) % HOST_RX_RING_COUNT);
     return 0;
+}
+
+int npu_wifi_host_rx_submit(uint32_t queue, const struct npu_wifi_host_rx_fragment *fragment)
+{
+    return npu_wifi_host_rx_submit_retries(queue, fragment, 0u);
 }

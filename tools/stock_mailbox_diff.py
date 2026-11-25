@@ -7,7 +7,7 @@ from io import BytesIO
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
-from unicorn import Uc, UC_ARCH_RISCV, UC_HOOK_CODE, UC_HOOK_MEM_WRITE, UC_MODE_RISCV32, __version__
+from unicorn import Uc, UC_ARCH_RISCV, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_RISCV32, __version__
 from unicorn.riscv_const import (
     UC_RISCV_REG_A0, UC_RISCV_REG_A1, UC_RISCV_REG_A2, UC_RISCV_REG_A3, UC_RISCV_REG_A4,
     UC_RISCV_REG_A5, UC_RISCV_REG_A6, UC_RISCV_REG_A7, UC_RISCV_REG_GP,
@@ -1419,8 +1419,39 @@ class FirmwarePair:
         if expected_counts is not None:
             compare_counts(expected_counts)
 
-    def wifi_rx_chain(self, selector, wrapped, lengths, mode='normal'):
+    def wifi_rx_chain(self, selector, wrapped, lengths, mode='normal', retry=None):
         stock, rebuilt, bases = self.wifi_rx_rings(2, (1, 0), (768, 768), True)
+        if retry is not None:
+            path, limit, recover_at = retry
+            fields = (GLOBAL + 0x2e9c, self.symbols['wifi_rx_error_retries'])
+            for trace, address, irq in zip((stock, rebuilt), fields, (CODE + 0x2a3c, self.symbols['npu_mailbox_interrupt'])):
+                assert trace.cpu.mem_read(address, 2) == b'\x03\x00'
+                if limit is not None:
+                    message = struct.pack('<III', 0x10 | (selector ^ 1), 15, 0xa5a50000 | limit)
+                    trace.cpu.mem_write(COMMAND, message)
+                    trace.registers[trace.slot + 4] = len(message)
+                    trace.registers[trace.slot + 12] = 1
+                    trace.mmio.clear()
+                    trace.outbound_reads = 0
+                    trace.call(irq, 8)
+                    assert trace.cpu.mem_read(address, 2) == struct.pack('<H', limit)
+                    assert trace.cpu.mem_read(COMMAND, len(message)) == message
+            if limit is not None:
+                assert stock.mmio == rebuilt.mmio
+
+        def delay(trace, address, size, busy, ready, release=None):
+            release = recover_at if release is None else release
+            trace.cpu.mem_write(address, busy.to_bytes(size, 'little'))
+            reads = []
+
+            def observe(cpu, access, seen, width, value, context):
+                if release is None or len(reads) < release:
+                    reads.append(seen)
+                    if len(reads) == release:
+                        cpu.mem_write(address, ready.to_bytes(size, 'little'))
+
+            handle = trace.cpu.hook_add(UC_HOOK_MEM_READ, observe, begin=address, end=address)
+            return reads, handle
         merge = sum(lengths) <= 1660
         count = len(lengths)
         rx_index = 767 if wrapped else 11
@@ -1516,6 +1547,8 @@ class FirmwarePair:
 
         process = self.symbols['npu_wifi_rx_process_chain']
         drain = self.symbols['npu_wifi_rx_drain_host' if merge else 'npu_wifi_rx_drain_chain_host']
+        if retry is not None and path == 'producer':
+            delays = [delay(trace, work_slots[-1] + 8, 1, 1, 0) for trace in (stock, rebuilt)]
         if pressure or mode in ('normal', 'runtime', 'incomplete'):
             stock.call(CODE + (0x7A56 if selector == 0 else 0x7D40), step_limit=100000)
         if runtime:
@@ -1524,6 +1557,15 @@ class FirmwarePair:
             result = 1
         else:
             result = rebuilt.call(process, selector, step_limit=100000)
+        if retry is not None and path == 'producer':
+            for trace, (reads, handle) in zip((stock, rebuilt), delays):
+                trace.cpu.hook_del(handle)
+                assert len(reads) == (1 + (limit & 255) if recover_at is None else recover_at), (limit, len(reads))
+            if recover_at is None:
+                assert result == 2
+                assert stock.cpu.mem_read(producer_addr, 2) == struct.pack('<H', (work_index + count - 1) % work_count)
+                assert rebuilt.cpu.mem_read(rebuilt_work + 4, 4) == struct.pack('<I', work_index)
+                return
         if mode == 'incomplete':
             assert result == 0 and logs[0] == logs[1] == []
             return
@@ -1568,7 +1610,32 @@ class FirmwarePair:
         for log in logs:
             log.clear()
 
-        if mode in ('normal', 'runtime'):
+        if retry is not None and path in ('scan', 'scan_shared', 'scan_max', 'host', 'submit'):
+            if path in ('scan', 'scan_shared', 'scan_max'):
+                address = work_slots[1] + 8
+                valid = stock.cpu.mem_read(address, 1)[0]
+                delays = [delay(trace, address, 1, valid & ~1, valid) for trace in (stock, rebuilt)]
+                if path == 'scan_shared':
+                    second = work_slots[2] + 8
+                    last_flags = stock.cpu.mem_read(second, 1)[0]
+                    second_delays = [delay(trace, second, 1, last_flags & ~1, last_flags, 3)
+                                     for trace in (stock, rebuilt)]
+            else:
+                address = host_ring + ((host_index + 2) % 512) * 24
+                delays = [delay(stock, address, 4, 1, 0)]
+                if path == 'submit':
+                    def inject(cpu, seen, size, context):
+                        if len(delays) == 1:
+                            delays.append(delay(rebuilt, address, 4, 1, 0))
+
+                    submit = self.symbols['npu_wifi_host_rx_submit_retries']
+                    rebuilt.cpu.hook_add(UC_HOOK_CODE, inject, begin=submit, end=submit)
+                else:
+                    delays.append(delay(rebuilt, address, 4, 1, 0))
+        if mode == 'chain_release_retry':
+            rebuilt.blocked_semaphores.add(28)
+
+        if mode in ('normal', 'runtime') and not (retry and path == 'scan_max'):
             stock.call(CODE + 0x9D6A)
             descriptor_scratch = STACK - (0x98 if merge else 0xB8)
             stock.cpu.mem_write(descriptor_scratch, bytes(8))
@@ -1578,12 +1645,53 @@ class FirmwarePair:
             rebuilt.call(self.symbols['npu_wifi_runtime_step'], 3, step_limit=200000)
             status = 1
         else:
-            status = rebuilt.call(drain, selector, step_limit=200000)
+            status = rebuilt.call(drain, selector, step_limit=2000000 if retry and path == 'scan_max' else 200000)
+        if retry is not None and path == 'scan_max':
+            assert status == 0 and len(delays[1][0]) == 65536
+            assert not logs[1] and rebuilt.cpu.mem_read(work_slots[0] + 8, 1)[0] & 1
+            return
+        if retry is not None and path in ('scan', 'scan_shared', 'host', 'submit'):
+            assert len(delays) == 2
+            for trace, (reads, handle) in zip((stock, rebuilt), delays):
+                trace.cpu.hook_del(handle)
+                expected = 1 + limit if recover_at is None else recover_at
+                if trace.stock and path in ('host', 'submit') and recover_at is None:
+                    expected *= count
+                assert len(reads) == expected, (path, trace.stock, limit, len(reads))
+            if path == 'scan_shared':
+                for trace, (reads, handle) in zip((stock, rebuilt), second_delays):
+                    trace.cpu.hook_del(handle)
+                    assert len(reads) == min(3, limit)
+                if limit == 2:
+                    assert status == 0 and not logs[1]
+                    return
+            if recover_at is None:
+                if path == 'scan':
+                    assert status == 0 and rebuilt.cpu.mem_read(work_slots[0] + 8, 1)[0] & 1
+                    assert rebuilt.cpu.mem_read(self.symbols['wifi_pool_write'], 4) == bytes(4)
+                else:
+                    assert status == 2 and rebuilt.cpu.mem_read(self.symbols['wifi_pool_write'], 4) == struct.pack('<I', count)
+                assert rebuilt.cpu.mem_read(host_producer, 4) == struct.pack('<I', host_index)
+                return
         if mode == 'late_dma_stall':
             assert status == 4 and rebuilt.call(drain, selector) == 4
             assert rebuilt.cpu.mem_read(host_producer, 4) == struct.pack('<I', (host_index + 1) % 512)
             assert rebuilt.cpu.mem_read(self.symbols['wifi_pool_write'], 4) == struct.pack('<I', 1)
             assert rebuilt.cpu.mem_read(work_slots[1] + 8, 1)[0] & 1
+            return
+        if mode == 'chain_release_retry':
+            assert status == 0xfffffffe
+            first_log = list(logs[1])
+            assert rebuilt.call(drain, selector) == 0xfffffffe and logs[1] == first_log
+            assert rebuilt.cpu.mem_read(host_producer, 4) == struct.pack('<I', (host_index + 1) % 512)
+            assert rebuilt.cpu.mem_read(self.symbols['wifi_pool_write'], 4) == bytes(4)
+            rebuilt.blocked_semaphores.remove(28)
+            assert rebuilt.call(drain, selector, step_limit=100000) == 1
+            assert rebuilt.call(drain, selector) == 0
+            assert rebuilt.cpu.mem_read(host_producer, 4) == struct.pack('<I', (host_index + count) % 512)
+            assert rebuilt.cpu.mem_read(SRAM, count * 2) == struct.pack(f'<{count}H', *old_ids)
+            starts = [entry for entry in logs[1] if entry[0] == HOST_RX_DMA + 0x38]
+            assert len(starts) == count
             return
         if mode == 'late_host_busy':
             assert status == 2 and rebuilt.call(drain, selector) == 0
@@ -1965,7 +2073,23 @@ def main():
     for case in chain_pressure:
         pair.wifi_rx_chain(*case)
     counts['wifi_rx_chain_pressure'] = len(chain_pressure)
-    chain_faults = tuple(itertools.product(range(2), ('late_host_busy', 'late_dma_stall')))
+    retry_cases = (('producer', None, 4), ('producer', 0, None), ('producer', 1, 2),
+                   ('producer', 256, None), ('producer', 257, 2), ('producer', 65535, 256),
+                   ('scan', 0, None), ('scan', 1, 2), ('scan', 3, None), ('scan', 256, 257),
+                   ('scan_shared', 2, 2), ('scan_shared', 3, 2),
+                   ('host', None, 4), ('host', 0, None), ('host', 1, 2), ('host', 256, 257),
+                   ('submit', 0, None), ('submit', 1, 2), ('submit', 256, 257))
+    for selector, retry in itertools.product(range(2), retry_cases):
+        pair.wifi_rx_chain(selector, True, (1001, 430, 390), retry=retry)
+    counts['wifi_rx_error_retries'] = len(retry_cases) * 2
+    pair.wifi_rx_chain(0, True, (1001, 430, 390), retry=('scan_max', 65535, None))
+    _, retry_guard = pair.make()
+    retry_guard.call(pair.symbols['npu_mailbox_init'])
+    retry_guard.cpu.mem_write(COMMAND, struct.pack('<III', 0x1f, 15, 0xbeefcafe))
+    for length, expected in ((8, 0), (9, 0), (10, 1)):
+        assert retry_guard.call(pair.symbols['npu_mbox_dispatch_shared'], 0, length, 0) == expected
+        assert retry_guard.cpu.mem_read(pair.symbols['wifi_rx_error_retries'], 2) == struct.pack('<H', 0xcafe if expected else 0)
+    chain_faults = tuple(itertools.product(range(2), ('late_host_busy', 'late_dma_stall', 'chain_release_retry')))
     for selector, fault in chain_faults:
         pair.wifi_rx_chain(selector, True, (1001, 430, 390), fault)
     host_rx_cases = tuple(itertools.product(range(2), (0, 2, 509, 510, 511),
@@ -1978,6 +2102,7 @@ def main():
     pair.host_rx_dma_timeout()
     result = {'passed': True, 'cases': counts, 'unicorn': __version__, 'stock_sha256': STOCK_DIGESTS['firmware'],
               'rebuild_only_cases': {'tunnel_slot_guards': tunnel_guards,
+                                     'wifi_rx_error_retry_length_and_no_wrap': 4,
                                      'wifi_hwnat_truncation': sum(result[1] for result in hwnat_results),
                                      'wifi_rx_pool_exhaustion_and_lock': len(ring_safety_cases),
                                      'wifi_rx_single_guard_and_retry': 8,
@@ -2010,8 +2135,8 @@ def main():
               'fixture_initialization': ['zeroed reserved descriptor bits in the stock multi-buffer stack scratch'],
               'excluded': ['full boot', 'live hardware timing', 'dynamic callback registration',
                            'live RX scheduling, TDMA interrupt delivery and Wi-Fi forwarding',
-                           'FE tunnel engine and slot 1 hardware diagnostic command 6',
-                           'Wi-Fi/PPE handlers other than type 1 IDs 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 29 and type 3 IDs 3, 4, 5']}
+                           'FE tunnel engine and slot 1 diagnostic selectors 1 and 2',
+                           'Wi-Fi/PPE handlers other than type 1 IDs 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 29, 30 and type 3 IDs 3, 4, 5']}
     args.output.write_text(json.dumps(result, indent=2) + '\n')
     print(f'PASS: {sum(counts.values())} stock/rebuilt RV32 mailbox comparisons: {counts}')
     print(f"PASS: {sum(result['rebuild_only_cases'].values())} rebuilt RV32 guard and failure cases")

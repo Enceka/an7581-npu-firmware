@@ -16,6 +16,9 @@ struct npu_wifi_host_rx_fragment {
 
 int npu_wifi_host_rx_import(void);
 int npu_wifi_host_rx_check_group(uint32_t queue, uint32_t count);
+int npu_wifi_host_rx_check_group_retries(uint32_t queue, uint32_t count, uint16_t retries);
 int npu_wifi_host_rx_submit(uint32_t queue, const struct npu_wifi_host_rx_fragment *fragment);
+int npu_wifi_host_rx_submit_retries(uint32_t queue, const struct npu_wifi_host_rx_fragment *fragment,
+                                    uint16_t retries);
 
 #endif
