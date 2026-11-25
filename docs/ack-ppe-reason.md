@@ -59,6 +59,36 @@ B 的 FIT SHA-256 为 `e0dcd6a32c76844f76713e292e180b5c40e9fa16f12943a36186d1bf8
 
 修复方向转到无线发送端。mt76 的 `mt7915_tx_prepare_skb()` 路径将实际分片长度写入 `TXP.len[]`，再把送给解析器的 DMA 段长度固定为 `MT_CT_PARSE_LEN`（72）。早期 CT217 的 71 字节硬件发送快照中，连续八个描述符为 `SD_LEN1=71`，缓冲地址重复；72 字节组的地址逐项变化。下一步对同一 token 同时采集描述符、`TXP.len[0]`（TXP 偏移 32）、提交和回收；验证解析器可读 72 字节、接收端交付真实帧长且每帧仅交付一次，再收窄 IFC 保护。
 
+### 中间 TX 环与真实 TXP 的关联诊断
+
+CT217 的原始 `mid1` 控制字为 `0x804c4047`（71 字节组）和 `0x804c4048`（72 字节组）。按 mt76 `dma.h` 的字段定义，两者的 `SD_LEN0` 都为 **76**，即 32 字节 TXD 加完整的 44 字节 `mt76_connac_fw_txp`；`SD_LEN1` 分别为 71 和 72，`LAST1=1`、`DONE=1`。旧诊断却只打印固定八个 token 的 TXP 前 16 字节，既漏掉 TXP 偏移 32 的 `len[0]`，也没按 `mid1.buf0` 选择对应 token。因此旧记录里的 TXP token 和 `mid1` 项要分开解读。
+
+计数还给出一个更具体的排查点。CT217 `ct217-5g-71byte-udp-1795412161` 的 before→after，`wdma_processed_mib1` 和 `txbm_to_wdma_mib` 都增加 8315，`wpdma_free_token_mib` 和 `txfree_to_bm_mib` 却各增加 **132872**；72 字节的 `ct217-5g-72byte-udp-1795412151` 四项都增加 **8309**。这些是整个引擎的计数，含测试窗内其他包。71 字节阶段的归还计数与发放数量出现约 16 倍差异，下一次应把 token 重复完成和复用状态放在长度之外一并采集。该轮 iperf 发送 6249 包、接收端汇总 22739 包；下一次接收程序须逐包记录唯一序号。
+
+两条生成路径应分别修改：软件包调用 `mt7915_tx_prepare_skb()`，先填写真实 `TXP.len[]`，再把 DMA 解析段固定为 72；硬转包由 PPE 表项选择 GDM3、NBQ 和 channel，再由 WDMA/WED 使用 BM 模板生成无线发送描述符。PonWrt 的 `942-net-airoha-encode-ct-wed-wireless-egress.patch` 实现后一条路径的路由及 WCID/BSS 特殊标签编码。单改软件准备函数无法改变后者生成的 `SD_LEN1`。原厂 ARM64 BM 初始化的离线逐指令对照核实了 8192 个硬件 token、128 字节 header、1900 字节 payload 容量、2048 字节 payload 步长，以及 header 内 token 和 payload 地址的初始写入；这些初值和每包生成时的真实 TXP 长度分开采集。
+
+PonWrt 新增只读 sysfs 属性 `/sys/bus/platform/devices/1fa03000.wireless-offload/tx_snapshot`，位于 `package/kernel/mt76/ct-wed/ct_wed_platform.c`，映射检查在 `ct_wed_tx_snapshot.h`。读取沿用 `bm_debug=1` 和当前 slot/IRQ/包池所有权门控：取两个中间环各自 DIDX 前两项，检查 `buf0` 位于 header 池且按 128 字节对齐，计算 token，再验证 `buf1` 与该 token 的分块 payload 地址一致。只在驱动已拥有的 DMA 内存中读取完整 TXD/TXP 和包前 72 字节。软件缓冲或外来地址报告 `error=-ERANGE`，保留原始描述符。
+
+每个有效映射输出地址计算出的 `token`、内存中的 `txp_token`、`nbuf`、TXP 第一段真实长度和 `txp_buf0`。输出分段均小于内核 `%ph` 的 64 字节上限，避免再次截去 TXP 尾部。采样复读描述符和两段内存，并比较前后 DIDX、BM 发放及归还计数；变化时报告 `stable=0`。`stable=1` 表示所比较的字节和计数在此次读取中相同，包生命周期还需接收端序号及独立计数窗对应。属性不写 MMIO、BM selector、描述符或包内容，也不暂停引擎。
+
+本次离线验证覆盖全部 8192 个 token 映射、边界和越界、外来地址、包数据变动、所有权丢失与输出长度；直接提取实现中的回调，以 AddressSanitizer/UndefinedBehaviorSanitizer 执行通过，并完成 AArch64 provider 编译。板上采集按隔离 RAM 镜像验收：先保持现有 IFC，确认 72 字节受测流的 BND 和包序号可对应；再协调可恢复的单变量保护调整，采集 71 字节同样字段。每阶段同时保存发放/归还增量和接收端唯一序号，按实际 `TXP.len[0]` 决定调整硬件解析窗口还是先修正回收。采样期间保持 Mac 默认上网 `en4`。
+
+#### 离线 RAM 镜像准备
+
+诊断实现已提交 PonWrt `9cb9af5e490f97c97e9a8c313b9c03593fe5053f`。构建从该提交提取 provider 的全部顶层源文件和头文件，逐个核对后编译完整模块；其中包含此前 `7fb2d45` 已提交的 WED RX 打包索引解码修正。镜像中其他 mt76 模块不变。为保持原 initramfs 的边界，最终模块使用 `strip-unneeded`，所有带 `SHF_ALLOC` 标志的节与 `strip-debug` 模块的名称、类型、对齐和内容逐项一致。
+
+离线产物 `build/private-ram-trials/ct-tx-snapshot-9cb9af5/ct243-tx-snapshot-ram.itb` 派生自 `build/npu-ctrl-NHmpX6Rk/image/ct243-rebuilt-npu-ram.itb`（SHA-256 `603c9bf3532cb7cfd7445dbf61c8fc2155aeb82fbb0c37523b81009433deb6aa`）。保留重建 NPU `8a4da12` 的 ELF `d0452be488a2b830348b231d47d79f948238edc66c3bbc6816f214c7777a8acd`，其代码载荷仍为 `bc5eaf9cded17a6f6d7a3cd8b6f211f5aa2167c18dd76f6b12a85f953fbd2da5`；IFC IPv4 总长上界仍为 57。只替换 `lib/modules/6.18.60/ct_wed_platform.ko`，其余 1099 个 cpio 条目逐项相同。原始 ARM64 Image 总长及 initramfs 外全部字节保持，DTB、工厂 EEPROM、LAN4 上联和 NAND 禁用配置通过离线校验。
+
+| 离线产物 | SHA-256 |
+|---|---|
+| RAM FIT | `5bcc0ffc4b4d808f7c7bace51aee43a46f39e4a665b671b8a3eec92f6204fbaa` |
+| 含 initramfs 的原始 ARM64 Image | `52a8710e936e55d1ff589d1fa1352335a74a4aa98318f33c8f5d574cafb04ce8` |
+| FIT 的压缩 kernel 数据 | `e94fb56f6b5ac5d4031a71de3511475d07012a73a0c0cdd003d78c0177868daa` |
+| `ct_wed_platform.ko`，58624 字节 | `ed817fe44c662040d6b4493a0493af50459423558b21bee22b8522b2d6ff6449` |
+| 未改动的 DTB | `86ea82d97327dd83e7343ce510dd3f641294cd38b159303384e68d9d1136aab7` |
+
+引导文件 `etc/modules.d/21-ct-wed-prepare` 保持 `ct_wed_platform prepare=1 prepare_bm=1 inspect=1 start_trace=1 bm_debug=1`，随后加载 `ct_wed_guard_v2`。`bm_debug` 是权限 `0444` 的模块参数，随模块首次加载启用。此次准备和复核全部离线完成；板上启动、读取 `tx_snapshot` 和逐包序号采集留给独占板子的主线执行。产物目录的 `manifest.json` 保存各源文件、模块、内核、固件和 FIT 摘要，以及条目与配置复核结果。
+
 ## 原始记录
 
 工作区 `build/ack-reason-lab/trial-{0,1,2}` 保存了端点 JSON、接口增量、路由以及 `before/active-2/active-8/active-15/after` 快照。诊断 FIT SHA-256 为 `e99b07612f088f2b593cf6c89bb7c382f0ddb1419ab39e0f1e8b0535c84d4dca`，从 RAM 引导，NAND 禁用。启动工具的末尾符号检查退出后，又用串口取得的固定 SSH 公钥逐项复核板型、空 MTD、重建载荷加载信息、WED `state=3 irq_ready=1 error=0` 和诊断入口；三次测试期间均为同一 boot ID `2b6426cd-9ba7-4320-82c2-918d5acccc10`。此次仅提交诊断结果，未改量产固件。
