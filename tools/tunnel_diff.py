@@ -62,12 +62,14 @@ def tunnel_cases(pair, code, globals_base, command, sram):
         rebuilt.cpu.mem_write(command, message)
         assert rebuilt.call(symbols['npu_tunnel_dispatch'], command, len(message)) == 0
         compare()
-    for address, length in ((0, 128), (0x3ffffffc, 4), (command + 1, 14),
-                            (0x7ffffffc, 8), (0x80000000, 4), (command, 3)):
+    invalid_windows = ((0, 128), (0x3ffffffc, 4), (command + 1, 14),
+                       (0x7ffffffc, 8), (0x80000000, 4), (command, 3))
+    for address, length in invalid_windows:
         assert rebuilt.call(symbols['npu_tunnel_dispatch'], address, length) == 0
         compare()
-    for symbol, value in (('sram_used', 0x78000), ('sram_used', 0x78000 - 0x13fff),
-                          ('sram_record_count', 100), ('wifi_pool_base', 0), (None, 0)):
+    allocation_failures = (('sram_used', 0x78000), ('sram_used', 0x78000 - 0x13fff),
+                           ('sram_record_count', 100), ('wifi_pool_base', 0), (None, 0))
+    for symbol, value in allocation_failures:
         _, empty = pair.make()
         empty.semaphore_indices = (18,)
         empty.word(symbols['wifi_pool_base'], sram)
@@ -78,4 +80,4 @@ def tunnel_cases(pair, code, globals_base, command, sram):
         empty.cpu.mem_write(command, struct.pack('<II2B', 3, 0, 2, 0))
         assert empty.call(symbols['npu_tunnel_dispatch'], command, 10) == 0
         assert bytes(empty.cpu.mem_read(symbols['srv6_lengths'], 8)) == bytes(8)
-    return 2 * len(cases) + len(invalid) + 6 + 5
+    return 2 * len(cases), len(invalid) + len(invalid_windows) + len(allocation_failures)

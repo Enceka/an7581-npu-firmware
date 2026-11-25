@@ -1635,7 +1635,7 @@ def main():
         print(f'PASS: {len(profiles)} RV32 cold-boot profiles')
         return
     counts = {'slot': 0, 'shared': 0, 'notify': 0, 'wifi_setter': 0, 'wifi_counter': 0, 'wifi_rx_rings': 0}
-    counts['tunnel_slot'] = tunnel_cases(pair, CODE, GLOBAL, COMMAND, SRAM)
+    counts['tunnel_slot'], tunnel_guards = tunnel_cases(pair, CODE, GLOBAL, COMMAND, SRAM)
     timer_cases = tuple(itertools.product((0, 7, 0x100, 0x107, 0x203, 0x307),
                                           (0, 0x20, 0x2000000, 0xFFEFFFFF)))
     for case in timer_cases:
@@ -1826,7 +1826,8 @@ def main():
     pair.host_rx_invalid()
     pair.host_rx_dma_timeout()
     result = {'passed': True, 'cases': counts, 'unicorn': __version__, 'stock_sha256': STOCK_DIGESTS['firmware'],
-              'rebuild_only_cases': {'wifi_rx_pool_exhaustion_and_lock': len(ring_safety_cases),
+              'rebuild_only_cases': {'tunnel_slot_guards': tunnel_guards,
+                                     'wifi_rx_pool_exhaustion_and_lock': len(ring_safety_cases),
                                      'wifi_rx_single_guard_and_retry': 8,
                                      'wifi_rx_direct_dma_stall_and_release_retry': 16,
                                      'wifi_rx_chain_faults': len(chain_faults),
@@ -1842,6 +1843,7 @@ def main():
               'stock_data_sha256': STOCK_DIGESTS['data'],
               'elf_sha256': hashlib.sha256(elf_bytes).hexdigest(),
               'modeled': ['mailbox and semaphore MMIO', 'mapped command buffer', 'stub callbacks',
+                          'hart0 slot 1 tunnel configuration, SRAM table and mailbox replies',
                           'per-case mhartid CSR', 'cold SRAM setup',
                           'timer 0 clock selection, PLIC claim and completion, and 10 ms BA tick',
                           'Connac2 RX descriptors, auxiliary SRAM allocations and PCIe maps',
@@ -1856,7 +1858,8 @@ def main():
               'fixture_initialization': ['zeroed reserved descriptor bits in the stock multi-buffer stack scratch'],
               'excluded': ['full boot', 'live hardware timing', 'dynamic callback registration',
                            'live RX scheduling, TDMA interrupt delivery and Wi-Fi forwarding',
-                           'Wi-Fi/PPE handlers other than type 1 IDs 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 29 and type 3 IDs 3, 4']}
+                           'FE tunnel engine and slot 1 hardware diagnostic command 6',
+                           'Wi-Fi/PPE handlers other than type 1 IDs 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 29 and type 3 IDs 3, 4, 5']}
     args.output.write_text(json.dumps(result, indent=2) + '\n')
     print(f'PASS: {sum(counts.values())} stock/rebuilt RV32 mailbox comparisons: {counts}')
     print(f"PASS: {sum(result['rebuild_only_cases'].values())} rebuilt RV32 guard and failure cases")
