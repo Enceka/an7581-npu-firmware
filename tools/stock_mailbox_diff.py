@@ -189,6 +189,27 @@ class FirmwarePair:
         else:
             assert not stock.mmio
 
+    def registered_buffer(self, hart, command, synchronous):
+        stock, rebuilt = self.make(hart, (command << 11) | 0x20 | synchronous)
+        stock.word(STOCK_GP - 0x758 + 4 * (20 * hart + 12 + command), CALLBACK)
+        assert rebuilt.call(self.symbols['npu_mbox_register_slot'], hart, command, CALLBACK) == 0
+        for address, size in ((0x82345000, 0xabcda055), (0x34567000, 0x10001),
+                              (0, 8), (0x82345000, 0x10000)):
+            outputs = []
+            for trace, irq, get in ((stock, CODE + 0x2a3c, CODE + 0x2be2),
+                                    (rebuilt, self.symbols['npu_mailbox_interrupt'],
+                                     self.symbols['npu_mbox_registered_buffer'])):
+                trace.registers[trace.slot] = address
+                trace.registers[trace.slot + 4] = size
+                trace.call(irq, hart + 8)
+                trace.cpu.mem_write(FIXTURE, b'\xa5' * 8)
+                result = trace.call(get, hart, command, FIXTURE, FIXTURE + 4)
+                outputs.append((result, bytes(trace.cpu.mem_read(FIXTURE, 8))))
+            expected = ((0, struct.pack('<IH', address, size & 0xffff) + b'\xa5\xa5')
+                        if address and size & 0xffff else (0xffffffff, b'\xa5' * 8))
+            assert outputs == [expected, expected] and stock.mmio == rebuilt.mmio
+            assert not stock.callbacks and not rebuilt.callbacks
+
     def shared(self, function_type, function_id, installed=False):
         stock, rebuilt = self.make()
         for trace in (stock, rebuilt):
@@ -1580,6 +1601,9 @@ def main():
     for case in timer_cases:
         pair.timer_irq(*case)
     counts['plic_timer_irq'] = len(timer_cases)
+    for hart, command, synchronous in itertools.product(range(7), range(8), (0, 1)):
+        pair.registered_buffer(hart, command, synchronous)
+    counts['registered_buffer'] = 7 * 8 * 2
     for hart in range(7):
         for command in range(16):
             for status_flags in (0x41, 0x48, 0x49):

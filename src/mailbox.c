@@ -15,6 +15,7 @@
 #define NPU_MBOX_REGISTER 0x20u
 #define NPU_MBOX_COMMAND_SHIFT 11u
 #define NPU_MBOX_COMMAND_COUNT 16u
+#define NPU_MBOX_HOST_SLOTS 8u
 #define NPU_MBOX_RETRY_LIMIT 30u
 #define NPU_WIFI_PCIE_ADDRESS_ID 0u
 #define NPU_WIFI_DESC_ID 1u
@@ -165,6 +166,10 @@ static npu_mbox_handler_t type2_handler;
 static npu_mbox_handler_t type3_handlers[NPU_MBOX_TYPE3_COUNT];
 static npu_mbox_handler_t type4_handler;
 static npu_mbox_slot_handler_t slot_handlers[NPU_HART_COUNT][NPU_MBOX_COMMAND_COUNT];
+static struct npu_registered_buffer {
+    uint32_t address;
+    uint16_t length;
+} registered_buffers[NPU_HART_COUNT][NPU_MBOX_HOST_SLOTS];
 static struct npu_wifi_message_state wifi_state;
 static struct npu_mailbox_snapshot mailbox_snapshots[NPU_HART_COUNT];
 
@@ -2079,8 +2084,24 @@ int npu_mbox_register_slot(uint32_t hart_id, uint32_t command,
     return 0;
 }
 
+int npu_mbox_registered_buffer(uint32_t hart_id, uint32_t command,
+                               uint32_t *address, uint16_t *length)
+{
+    if (hart_id >= NPU_HART_COUNT || command >= NPU_MBOX_HOST_SLOTS || !address || !length)
+        return -1;
+    struct npu_registered_buffer buffer = registered_buffers[hart_id][command];
+    if (!buffer.address || !buffer.length)
+        return -1;
+    *address = buffer.address;
+    *length = buffer.length;
+    return 0;
+}
+
 void npu_mailbox_init(void)
 {
+    for (uint32_t hart = 0; hart < NPU_HART_COUNT; ++hart)
+        for (uint32_t command = 0; command < NPU_MBOX_HOST_SLOTS; ++command)
+            registered_buffers[hart][command] = (struct npu_registered_buffer){0};
     npu_mmio_write32(NPU_MAILBOX_BASE + 8u, 1u);
     for (uint32_t index = 0; index < 7u; ++index) {
         npu_mmio_write32(NPU_MAILBOX_BASE + 0x0cu + index * 4u,
@@ -2134,10 +2155,13 @@ void npu_mailbox_interrupt(uint32_t source)
         npu_mmio_write32(slot + 0x0cu, status);
     }
 
-    if ((status & NPU_MBOX_REGISTER) != 0u)
-        return;
-
     uint32_t command = (status >> NPU_MBOX_COMMAND_SHIFT) & 0xfu;
+    if ((status & NPU_MBOX_REGISTER) != 0u) {
+        if (command < NPU_MBOX_HOST_SLOTS)
+            registered_buffers[hart_id][command] = (struct npu_registered_buffer){parameter, length};
+        return;
+    }
+
     npu_mbox_slot_handler_t handler = slot_handlers[hart_id][command];
     uint16_t result = 0u;
     if (handler != 0) {

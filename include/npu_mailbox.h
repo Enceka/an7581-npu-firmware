@@ -37,6 +37,8 @@ void npu_mailbox_init(void);
 void npu_mailbox_interrupt(uint32_t source);
 int npu_mbox_register_slot(uint32_t hart_id, uint32_t command,
                            npu_mbox_slot_handler_t handler);
+int npu_mbox_registered_buffer(uint32_t hart_id, uint32_t command,
+                               uint32_t *address, uint16_t *length);
 uint32_t npu_notify_host(uint32_t destination, uint32_t command,
                          uint16_t argument);
 int npu_mbox_register(uint32_t function_type, uint32_t function_id,

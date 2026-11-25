@@ -403,8 +403,20 @@ static void test_slot_dispatch(void)
 
     reset_mmio();
     registers[slot_status / 4u] = 0x3921u;
+    registers[(slot_status - 12u) / 4u] = 0x81234560u;
+    registers[(slot_status - 8u) / 4u] = 0xfeed0018u;
     npu_mailbox_interrupt(9u);
     assert(write_count == 1u);
+    uint32_t address = 0u;
+    uint16_t length = 0u;
+    assert(npu_mbox_registered_buffer(1u, 7u, &address, &length) == 0);
+    assert(address == 0x81234560u && length == 24u);
+    assert(npu_mbox_registered_buffer(1u, 6u, &address, &length) < 0);
+    assert(npu_mbox_registered_buffer(0u, 7u, &address, &length) < 0);
+    assert(npu_mbox_registered_buffer(8u, 7u, &address, &length) < 0);
+    assert(npu_mbox_registered_buffer(1u, 8u, &address, &length) < 0);
+    assert(npu_mbox_registered_buffer(1u, 7u, 0, &length) < 0);
+    assert(npu_mbox_registered_buffer(1u, 7u, &address, 0) < 0);
 
     reset_mmio();
     registers[slot_status / 4u] = 0x4149u;
@@ -422,6 +434,8 @@ static void test_slot_dispatch(void)
     assert(writes[5][0] == 0xbcu && writes[5][1] == 0x3800u);
     assert(writes[6][0] == 0xb8u && writes[6][1] == 42u);
     assert(writes[7][0] == LOCK_RELEASE(1u) && writes[7][1] == 0x100u);
+    npu_mailbox_init();
+    assert(npu_mbox_registered_buffer(1u, 7u, &address, &length) < 0);
 }
 
 int main(void)

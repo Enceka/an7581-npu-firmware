@@ -110,6 +110,8 @@
 
 ### 5.2 Linux Wi-Fi 命令缓冲区
 
+Host 发送的状态 bit 5 选择缓冲登记分支。原厂 `0x2b36` 把完整 32 位参数和低 16 位长度存入该 hart 的槽位；`0x2be2` 在两项都非零时才将其写回调用者。地址或长度置零即撤销登记。该分支不运行槽 handler；异步模式只保留入口的提前确认，不另发通知，同步模式不写 done。重建版按 host 的 8 核、每核 8 槽边界独立保存，初始化 mailbox 时清空，`npu_mbox_registered_buffer()` 只查询登记值。差分覆盖七个已接 IRQ 的 hart、全部八个 host 槽、同步与异步，以及连续覆盖和撤销。
+
 `npu_wifi.ko` 的 relocation 显示多个同步 `host_notify_npuMbox()` 调用。初始化反汇编观察到的几个构造样本：
 
 | 首字节 | ID (`+4`) | RV32 handler 偏移 | `+8` 的读取和状态写入 |
