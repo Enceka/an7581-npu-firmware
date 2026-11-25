@@ -11,7 +11,10 @@
 
 #define NATIVE_LOCK 27u
 #define NATIVE_SLOTS 32u
-#define NATIVE_CAPS 7u
+#define NATIVE_CAPS 15u
+#define NATIVE_LAN1_SELECTOR 2u
+#define NATIVE_LAN1_ID 24u
+#define NATIVE_LAN1_ENDPOINT 512u
 const uint32_t npu_ct_native_pairs_profile = 1u;
 
 struct native_endpoint {
@@ -31,7 +34,7 @@ struct native_buffer {
 };
 struct native_state {
     struct native_pair pairs[NATIVE_SLOTS];
-    struct native_endpoint endpoints[512];
+    struct native_endpoint endpoints[513];
     struct native_buffer buffers[NPU_WIFI_POOL_COUNT];
     uint32_t quarantine[2];
     uint32_t generation[2];
@@ -59,7 +62,7 @@ static void native_unlock(uintptr_t lock)
 }
 static uint32_t native_endpoint_id(uint32_t selector, uint32_t wcid)
 {
-    return selector * 256u + wcid;
+    return selector == NATIVE_LAN1_SELECTOR ? NATIVE_LAN1_ENDPOINT : selector * 256u + wcid;
 }
 static uint32_t native_src(const struct native_pair *pair)
 {
@@ -112,7 +115,7 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
         raw[i] = npu_mmio_read32(payload + i * 4u);
     int32_t status = -22;
     uint32_t caps = 0u;
-    if (raw[0] != 0x43545031u || (raw[1] & 0xffffu) != 1u ||
+    if (raw[0] != 0x43545031u || (raw[1] & 0xffffu) != 2u ||
         raw[13] != 0u || npu_mmio_read32(payload + 56u) != (uint32_t)-115)
         goto reply;
     uint32_t granted;
@@ -151,7 +154,8 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
         goto unlock;
     }
     if (op == 4u) {
-        if (src_selector > 1u || src_wcid == 0u || src_wcid > 255u || raw[6] == 0u) {
+        if (((src_selector > 1u || src_wcid == 0u || src_wcid > 255u) &&
+             !(src_selector == NATIVE_LAN1_SELECTOR && src_wcid == NATIVE_LAN1_ID)) || raw[6] == 0u) {
             status = -22;
             goto unlock;
         }
@@ -185,15 +189,19 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
         status = pair->inflight ? -11 : 0;
         goto unlock;
     }
-    if (op != 1u || src_selector > 1u || dst_selector > 1u ||
-        !src_wcid || src_wcid > 255u || !dst_wcid || dst_wcid > 255u ||
+    bool wired_destination = dst_selector == NATIVE_LAN1_SELECTOR &&
+                             dst_wcid == NATIVE_LAN1_ID && (raw[9] >> 24u) == 0u;
+    if (op != 1u || src_selector > 1u ||
+        !src_wcid || src_wcid > 255u ||
+        (!wired_destination && (dst_selector > 1u || !dst_wcid || dst_wcid > 255u)) ||
         !raw[6] || !raw[7] || (!raw[4] && !raw[5]) ||
         !native_mac_valid((const uint8_t *)raw + 40u) ||
         !native_mac_valid((const uint8_t *)raw + 46u)) {
         status = -22;
         goto unlock;
     }
-    if (!wifi_rx_rings[src_selector].count || !wifi_rx_rings[dst_selector].count) {
+    if (!wifi_rx_rings[src_selector].count ||
+        (!wired_destination && !wifi_rx_rings[dst_selector].count)) {
         status = -11;
         goto unlock;
     }
@@ -254,7 +262,8 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
         if (epochs[i] > endpoint->epoch) {
             endpoint->epoch = epochs[i];
             endpoint->blocked = 0u;
-            state->quarantine[ids[i] >> 8u] = wifi_rx_rings[ids[i] >> 8u].count;
+            if (ids[i] != NATIVE_LAN1_ENDPOINT)
+                state->quarantine[ids[i] >> 8u] = wifi_rx_rings[ids[i] >> 8u].count;
         }
     }
     state->generation[0] = raw[4];

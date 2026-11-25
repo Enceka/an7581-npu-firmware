@@ -38,7 +38,7 @@ class Native:
                 sepoch=1, depoch=1, generation=1, smac=SMAC, dmac=DMAC, raw=None):
         if raw is None:
             raw = bytearray(72)
-            struct.pack_into('<4I', raw, 0, 0x10, 34, 0x43545031, 1 | op << 16)
+            struct.pack_into('<4I', raw, 0, 0x10, 34, 0x43545031, 2 | op << 16)
             struct.pack_into('<IIQIIHHBBBB', raw, 16, slot, token, generation, sepoch, depoch,
                              swcid, dwcid, src, dst, 0, 0)
             raw[48:54] = smac
@@ -206,7 +206,7 @@ class Native:
     def drain_quarantine(self):
         packets = []
         for selector, wcid in ((0, 3), (1, 2)):
-            count = self.word(self.state + 32 * 64 + 512 * 8 + 3000 * 8 + selector * 4)
+            count = self.word(self.state + 32 * 64 + 513 * 8 + 3000 * 8 + selector * 4)
             for _ in range(count):
                 packet = self.take(selector, wcid)
                 assert self.submit(packet)[0] == 0
@@ -233,21 +233,21 @@ def run(pair):
         test.r.blocked_semaphores.clear()
     records = test.word(pair.symbols['sram_record_count'])
     def competing_caps():
-        assert test.command() == (-11, 7)
+        assert test.command() == (-11, 15)
     assert test.interleave(lambda: test.command(), pair.symbols['native_state'], competing_caps, pair_locked=True) == 1
     test.counter += 1
-    assert test.command() == (0, 7)
+    assert test.command() == (0, 15)
     assert test.word(pair.symbols['sram_record_count']) == records + 1
     for length in (0, 7, 8, 71, 73):
         request = bytearray(80)
-        struct.pack_into('<4I', request, 0, 0x10, 34, 0x43545031, 1)
+        struct.pack_into('<4I', request, 0, 0x10, 34, 0x43545031, 2)
         struct.pack_into('<iI', request, 64, -115, 0)
         test.r.cpu.mem_write(COMMAND, bytes(request))
         assert test.r.call(pair.symbols['npu_mbox_dispatch_shared'], COMMAND, length, 0) == 0
         assert bytes(test.r.cpu.mem_read(COMMAND, 80)) == bytes(request)
     test.checks.append('unavailable pair allocation keeps native fallback and gateway PPE2; concurrent CAPS serializes one allocation')
-    assert test.command(1) == (0, 7)
-    assert test.command(1) == (0, 7)
+    assert test.command(1) == (0, 15)
+    assert test.command(1) == (0, 15)
     test.drain_quarantine()
     for family in (4, 6):
         for tcp in (False, True):
@@ -266,66 +266,66 @@ def run(pair):
 
     packet = test.take()
     assert test.submit(packet)[0] == 1
-    assert test.command(2) == (-11, 7)
+    assert test.command(2) == (-11, 15)
     stale = test.take()
     assert test.submit(stale)[0] == 0
     test.release(stale)
-    assert test.command(1, token=2) == (-11, 7)
+    assert test.command(1, token=2) == (-11, 15)
     test.complete(packet, lock_retry=True)
-    assert test.command(2) == (-11, 7)
+    assert test.command(2) == (-11, 15)
     assert test.r.call(pair.symbols['npu_wifi_rx_tdma_complete']) == 1
     test.completed += 1
-    assert test.command(2) == (0, 7)
-    assert test.command(2) == (0, 7)
-    assert test.command(1) == (-116, 7)
+    assert test.command(2) == (0, 15)
+    assert test.command(2) == (0, 15)
+    assert test.command(1) == (-116, 15)
     test.checks.append('DEL closes immediately, waits actual release and final FIFO ref, tombstone rejects stale PUT')
 
-    assert test.command(1, token=2) == (0, 7)
+    assert test.command(1, token=2) == (0, 15)
     test.drain_quarantine()
     held = test.ba_hold(test.take())
-    assert test.command(4, sepoch=1) == (0, 7)
-    assert test.command(1, token=3) == (-116, 7)
-    assert test.command(1, token=3, sepoch=2) == (0, 7)
+    assert test.command(4, sepoch=1) == (0, 15)
+    assert test.command(1, token=3) == (-116, 15)
+    assert test.command(1, token=3, sepoch=2) == (0, 15)
     test.drain_quarantine()
     test.ba_flush(held)
     current = test.take()
     assert test.submit(current)[0] == 1
-    assert test.command(3) == (-11, 7)
+    assert test.command(3) == (-11, 15)
     test.complete(current)
-    assert test.command(3) == (0, 7)
+    assert test.command(3) == (0, 15)
     test.checks.append('endpoint revoke persists until strictly newer epoch; old BA owner never revives')
 
-    assert test.command(1, token=4, sepoch=2) == (0, 7)
+    assert test.command(1, token=4, sepoch=2) == (0, 15)
     test.drain_quarantine()
     current = test.take()
     # Failed semaphore acquisition changes no packet/descriptor ownership.
     test.r.blocked_semaphores.add(27)
     assert test.submit(current)[0] == 0xfffffffe
-    assert test.command(2, token=4) == (-11, 7)
+    assert test.command(2, token=4) == (-11, 15)
     test.r.blocked_semaphores.clear()
     assert test.submit(current)[0] == 1
-    assert test.command(4, src=0, swcid=3, sepoch=1) == (-11, 7)
+    assert test.command(4, src=0, swcid=3, sepoch=1) == (-11, 15)
     test.complete(current, unbound=True)
-    assert test.command(4, src=0, swcid=3, sepoch=1) == (0, 7)
-    assert test.command(1, token=5, sepoch=2) == (-116, 7)
-    assert test.command(1, token=5, sepoch=2, depoch=2) == (0, 7)
+    assert test.command(4, src=0, swcid=3, sepoch=1) == (0, 15)
+    assert test.command(1, token=5, sepoch=2) == (-116, 15)
+    assert test.command(1, token=5, sepoch=2, depoch=2) == (0, 15)
     test.checks.append('destination endpoint revocation drains source flow; table lock contention retries cleanly')
 
     gateway = test.take(dmac=GATEWAY)
     assert test.submit(gateway) == (1, 0x7f8087ff)
     test.complete(gateway)
-    assert test.command(1, token=4, sepoch=2, depoch=2) == (-116, 7)
-    assert test.command(1, token=6, sepoch=2, depoch=2, generation=0) == (-22, 7)
-    assert test.command(1, token=6, sepoch=2, depoch=2, src=2) == (-22, 7)
-    assert test.command(1, token=6, sepoch=2, depoch=2, smac=b'\xff' * 6) == (-22, 7)
+    assert test.command(1, token=4, sepoch=2, depoch=2) == (-116, 15)
+    assert test.command(1, token=6, sepoch=2, depoch=2, generation=0) == (-22, 15)
+    assert test.command(1, token=6, sepoch=2, depoch=2, src=2) == (-22, 15)
+    assert test.command(1, token=6, sepoch=2, depoch=2, smac=b'\xff' * 6) == (-22, 15)
     test.checks.append('gateway keeps original guard and PPE2; malformed and stale control requests reject')
 
     test.drain_quarantine()
     for op, token in ((2, 6), (3, 7)):
         caller = test.take()
         held = test.ba_hold(test.take(), sequence=token + 1)
-        assert test.command(op, token=token - 1, sepoch=2, depoch=2) == (0, 7)
-        assert test.command(1, token=token, sepoch=2, depoch=2) == (0, 7)
+        assert test.command(op, token=token - 1, sepoch=2, depoch=2) == (0, 15)
+        assert test.command(1, token=token, sepoch=2, depoch=2) == (0, 15)
         test.drain_quarantine()
         assert test.submit(caller)[0] == 0
         test.release(caller)
@@ -337,12 +337,12 @@ def run(pair):
 
     packet = test.take()
     assert test.submit(packet)[0] == 1
-    assert test.command(1, slot=1, token=8, sepoch=2, depoch=2, smac=bytes.fromhex('328024771438')) == (0, 7)
+    assert test.command(1, slot=1, token=8, sepoch=2, depoch=2, smac=bytes.fromhex('328024771438')) == (0, 15)
     assert test.word(test.state + 56) == 1
-    assert test.command(2, token=7) == (-11, 7)
+    assert test.command(2, token=7) == (-11, 15)
     test.complete(packet)
-    assert test.command(2, token=7) == (0, 7)
-    assert test.command(1, token=9, sepoch=2, depoch=2) == (0, 7)
+    assert test.command(2, token=7) == (0, 15)
+    assert test.command(1, token=9, sepoch=2, depoch=2) == (0, 15)
     test.drain_quarantine()
     test.checks.append('unrelated pair PUT clears stamps while preserving existing TDMA completion references')
 
@@ -350,17 +350,17 @@ def run(pair):
     index = test.word(pair.symbols['wifi_rx_tdma_next'] + 4)
     slot = test.ring + (1024 + index) * 32
     def revoke_before_publish():
-        assert test.command(2, token=9) == (-11, 7)
+        assert test.command(2, token=9) == (-11, 15)
     assert test.interleave(lambda: test.submit(packet), slot + 20, revoke_before_publish) == 1
     def revoke_after_detach():
-        assert test.command(2, token=9) == (-11, 7)
-    stamp_pair = test.state + 32 * 64 + 512 * 8 + packet['buffer'] * 8 + 6
+        assert test.command(2, token=9) == (-11, 15)
+    stamp_pair = test.state + 32 * 64 + 513 * 8 + packet['buffer'] * 8 + 6
     assert test.interleave(lambda: test.complete(packet), stamp_pair, revoke_after_detach) == 1
     test.completed += 1
-    assert test.command(2, token=9) == (0, 7)
+    assert test.command(2, token=9) == (0, 15)
     test.checks.append('interleaved RV32 DEL before TDMA producer publish and during completion detach waits for final FIFO pop')
 
-    assert test.command(1, token=10, sepoch=2, depoch=2) == (0, 7)
+    assert test.command(1, token=10, sepoch=2, depoch=2) == (0, 15)
     test.drain_quarantine()
     malformed = [
         (4, False, 12, b'\x08\x06'), (4, False, 14, b'\x46'),
@@ -381,14 +381,14 @@ def run(pair):
     test.checks.append('ARP, IPv4 options/fragments, IPv6 extensions/jumbo/zero UDP checksum, malformed TCP/UDP and FIN/RST stay host')
 
     assert test.command(1, slot=2, token=11, src=0, dst=1, swcid=2, dwcid=3,
-                        sepoch=1, depoch=1) == (0, 7)
+                        sepoch=1, depoch=1) == (0, 15)
     test.drain_quarantine()
     packet = test.take(selector=0, wcid=2)
     assert test.submit(packet) == (1, 0x7f4087ff)
     test.complete(packet)
     test.checks.append('both selectors admit authorized Linux/raw WCID without offsets and maintain separate endpoint epochs')
 
-    assert test.command(1, token=12, sepoch=2, depoch=2) == (0, 7)
+    assert test.command(1, token=12, sepoch=2, depoch=2) == (0, 15)
     cursor = pair.symbols['wifi_rx_cursors'] + 20
     index = test.word(cursor + 8)
     ring = pair.symbols['wifi_rx_rings'] + (4 + 768 * 2)
@@ -399,25 +399,25 @@ def run(pair):
         source = COMMAND | ((HOST_RX_SOURCE + buffer * 2048) & 0x3fffffff)
         test.r.cpu.mem_write(source, bytes(80))
         test.r.word(test.bases[1] + entry * 16 + 4, 0x80000000 | (fragment << 30) | (80 << 16))
-        stamp = test.state + 32 * 64 + 512 * 8 + buffer * 8
+        stamp = test.state + 32 * 64 + 513 * 8 + buffer * 8
         stamps.append(stamp)
         test.r.word(stamp, 2)
     before = test.word(pair.symbols['wifi_rx_tdma_next'] + 4)
     assert test.r.call(pair.symbols['npu_wifi_rx_process_chain'], 1, step_limit=20000) == 1
     assert test.word(pair.symbols['wifi_rx_tdma_next'] + 4) == before
     assert all(test.word(stamp) == 0 for stamp in stamps)
-    assert test.word(test.state + 32 * 64 + 512 * 8 + 3000 * 8 + 4) == 2
+    assert test.word(test.state + 32 * 64 + 513 * 8 + 3000 * 8 + 4) == 2
     test.checks.append('actual RX chain consumes quarantine descriptors with zero stamps and sends merged packet to host')
 
-    assert test.command(1, token=13, sepoch=2, depoch=2, generation=2) == (0, 7)
-    assert test.command(1, token=14, sepoch=2, depoch=2, generation=1) == (-116, 7)
-    assert test.command(1, slot=3, token=14, swcid=5, sepoch=0xffffffff, depoch=2, generation=2) == (0, 7)
-    assert test.command(4, swcid=5, sepoch=0xffffffff) == (0, 7)
-    assert test.command(1, slot=3, token=15, swcid=5, sepoch=0, depoch=2, generation=2) == (-22, 7)
-    assert test.command(1, slot=3, token=15, swcid=5, sepoch=0xffffffff, depoch=2, generation=2) == (-116, 7)
-    assert test.command(1, token=0, sepoch=2, depoch=2, generation=2) == (-22, 7)
-    assert test.command(1, token=0xffffffff, sepoch=2, depoch=2, generation=2) == (0, 7)
-    assert test.command(1, token=1, sepoch=2, depoch=2, generation=2) == (-116, 7)
+    assert test.command(1, token=13, sepoch=2, depoch=2, generation=2) == (0, 15)
+    assert test.command(1, token=14, sepoch=2, depoch=2, generation=1) == (-116, 15)
+    assert test.command(1, slot=3, token=14, swcid=5, sepoch=0xffffffff, depoch=2, generation=2) == (0, 15)
+    assert test.command(4, swcid=5, sepoch=0xffffffff) == (0, 15)
+    assert test.command(1, slot=3, token=15, swcid=5, sepoch=0, depoch=2, generation=2) == (-22, 15)
+    assert test.command(1, slot=3, token=15, swcid=5, sepoch=0xffffffff, depoch=2, generation=2) == (-116, 15)
+    assert test.command(1, token=0, sepoch=2, depoch=2, generation=2) == (-22, 15)
+    assert test.command(1, token=0xffffffff, sepoch=2, depoch=2, generation=2) == (0, 15)
+    assert test.command(1, token=1, sepoch=2, depoch=2, generation=2) == (-116, 15)
     test.checks.append('stale bridge generation/token and epoch/token wrap remain closed')
     return dict(passed=True, mailbox_commands=test.counter, completions=test.completed,
                 checks=test.checks, native_sram_address=hex(test.state),
