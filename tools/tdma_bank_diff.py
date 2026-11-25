@@ -111,9 +111,12 @@ def exercise(pair, mode, selector, short_pad, index, behavior):
         assert call() == 0xffffffff and snapshot(source) == duplicate and not log
         trace.word(slot + 4, int.from_bytes(post[1][4:8], 'little'))
         flow_id = (0x2000 if expected == 0x7f8087ff else 0) | 0x123
-        trace.word(TDMA_DONE - 4, (0x17 << 16) | flow_id)
-        trace.word(TDMA_DONE, old_id | (0 if behavior == 'unbound' else 0x10000))
-        trace.word(TDMA_DONE + 4, 1)
+        done = TDMA_DONE + (0x1000 if expected == 0x7f8087ff else 0)
+        trace.word(TDMA_DONE + 4, 0)
+        trace.word(TDMA_DONE + 0x1004, 0)
+        trace.word(done - 4, (0x17 << 16) | flow_id)
+        trace.word(done, old_id | (0 if behavior == 'unbound' else 0x10000))
+        trace.word(done + 4, 1)
         assert trace.call(pair.symbols['npu_wifi_rx_tdma_complete']) == 1
         if behavior == 'unbound':
             assert int.from_bytes(trace.cpu.mem_read(work + 4, 2), 'little') == flow_id

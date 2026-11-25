@@ -312,6 +312,9 @@ static bool wifi_rx_shared_ready;
 static uint32_t wifi_rx_tdma_base;
 static uint32_t wifi_rx_tdma_next[2];
 static uint32_t wifi_rx_tdma_reclaimed[2];
+#if NPU_CT_TDMA_BANK
+static uint32_t wifi_rx_tdma_done_next;
+#endif
 static bool wifi_rx_tdma_started;
 static bool wifi_rx_tdma_unavailable;
 
@@ -769,6 +772,10 @@ int npu_wifi_rx_tdma_start(void)
     npu_mmio_write32(NPU_WIFI_TDMA_DMA_CONFIG, 3u);
     uint32_t config = npu_mmio_read32(NPU_WIFI_TDMA_DONE_CONFIG);
     npu_mmio_write32(NPU_WIFI_TDMA_DONE_CONFIG, (config & 0xfff300ffu) | 0x00190100u);
+#if NPU_CT_TDMA_BANK
+    config = npu_mmio_read32(NPU_WIFI_TDMA_DONE_CONFIG + 0x1000u);
+    npu_mmio_write32(NPU_WIFI_TDMA_DONE_CONFIG + 0x1000u, (config & 0xfff300ffu) | 0x00190100u);
+#endif
     wifi_rx_tdma_started = true;
     return 0;
 }
@@ -880,12 +887,34 @@ enum npu_wifi_rx_work_result npu_wifi_rx_tdma_submit(uint32_t selector,
 
 enum npu_wifi_rx_work_result npu_wifi_rx_tdma_complete(void)
 {
+#if NPU_CT_TDMA_BANK
+    if (wifi_rx_tdma_base == 0u)
+        return NPU_WIFI_RX_WORK_EMPTY;
+    /* PPE1 and PPE2 own independent completion windows. Alternate the first
+     * bank even on a retry so one busy queue cannot starve the other bank. */
+    uint32_t bank = wifi_rx_tdma_done_next;
+    wifi_rx_tdma_done_next = bank ^ 1u;
+    uintptr_t done_base = NPU_WIFI_TDMA_BASE;
+    uint32_t completion = NPU_WIFI_TDMA_DONE_INVALID;
+    for (uint32_t attempt = 0u; attempt < 2u; ++attempt, bank ^= 1u) {
+        done_base = NPU_WIFI_TDMA_BASE + bank * 0x1000u;
+        if ((npu_mmio_read32(done_base + NPU_WIFI_TDMA_DONE_COUNT) & 0xffffu) == 0u)
+            continue;
+        completion = npu_mmio_read32(done_base + NPU_WIFI_TDMA_DONE_FIFO);
+        if ((completion & NPU_WIFI_TDMA_DONE_INVALID) == 0u)
+            break;
+    }
+    if ((completion & NPU_WIFI_TDMA_DONE_INVALID) != 0u)
+        return NPU_WIFI_RX_WORK_EMPTY;
+#else
+    const uintptr_t done_base = NPU_WIFI_TDMA_BASE;
     if (wifi_rx_tdma_base == 0u ||
         (npu_mmio_read32(NPU_WIFI_TDMA_BASE + NPU_WIFI_TDMA_DONE_COUNT) & 0xffffu) == 0u)
         return NPU_WIFI_RX_WORK_EMPTY;
     uint32_t completion = npu_mmio_read32(NPU_WIFI_TDMA_BASE + NPU_WIFI_TDMA_DONE_FIFO);
     if ((completion & NPU_WIFI_TDMA_DONE_INVALID) != 0u)
         return NPU_WIFI_RX_WORK_EMPTY;
+#endif
     uint32_t buffer_id = completion & 0xffffu;
     int status = -1;
     if (buffer_id < NPU_WIFI_POOL_COUNT) {
@@ -903,7 +932,7 @@ enum npu_wifi_rx_work_result npu_wifi_rx_tdma_complete(void)
             npu_io_fence();
             uintptr_t address = NPU_COMMAND_WINDOW | (wifi_rx_cursors[source_band].packet_base +
                                 (buffer_id << NPU_WIFI_PACKET_SHIFT));
-            uint32_t info = npu_mmio_read32(NPU_WIFI_TDMA_BASE + NPU_WIFI_TDMA_DONE_INFO);
+            uint32_t info = npu_mmio_read32(done_base + NPU_WIFI_TDMA_DONE_INFO);
             uint32_t selector = npu_mmio_read8(address + 13u) >= 0x24u;
             const struct npu_wifi_rx_packet packet = {address, buffer_id, npu_mmio_read16(address)};
             enum npu_wifi_rx_work_result result = wifi_rx_enqueue_host(selector, &packet,
@@ -932,7 +961,7 @@ enum npu_wifi_rx_work_result npu_wifi_rx_tdma_complete(void)
     }
 acknowledge:
     npu_io_fence();
-    npu_mmio_write32(NPU_WIFI_TDMA_BASE + NPU_WIFI_TDMA_DONE_FIFO, NPU_WIFI_TDMA_DONE_POP);
+    npu_mmio_write32(done_base + NPU_WIFI_TDMA_DONE_FIFO, NPU_WIFI_TDMA_DONE_POP);
     return status == 0 ? NPU_WIFI_RX_WORK_DONE : NPU_WIFI_RX_WORK_DROPPED;
 }
 
