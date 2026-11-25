@@ -187,8 +187,42 @@ PonWrt `71eac7e`（补丁 950）把每核 coherent mailbox 从 256 扩至 8192 �
 
 最终板测汇总为工作区 `build/private-ram-trials/ct-mailbox950-npu-115cc65/board-acceptance.json`。设备保持该源码版 RAM 镜像、IFC57、WED `state=3 irq_ready=1 error=0`，NAND 禁用且 MTD 为空；临时验收模块已卸载，bridge 链只保留原 flow-add 规则，Mac 默认路由为 `en4`。本轮未刷写 NAND。
 
+### 同布局完整统计旁路对照
+
+对 `bb7f170` 做完整统计块旁路，以分离 GET 2 常驻计数与其它转发代码的成本。将 `0x8400287c` 的 `bne a5,zero,+0x104` 改为 `beq zero,zero,+0x104`，跳至 `0x84002980`；实际只有两个代码字节变化。19,836 字节 NPU 的所有地址保持，40,886,280 字节原始 Image 另有 32 字节 loader 摘要变化，其余 1,099 项 cpio、FDT、IFC57、host 949/950 保持一致。该镜像用于诊断，跳过版冻结 GET 2 RX 统计。
+
+完整副作用比较覆盖 256 个路由、16 个短包、20 个 BA 场景，共 402 次成对 route/service 调用；非统计且非栈写入、MMIO 顺序、返回值及 route 其它位一致。普通 type0/WCID1 路径由 572 降至 472 条指令，统计区由 4 读 / 5 写降至零。报告为工作区 `build/npu-rx-statistics-full-bypass-bb7f170/verification.json`，镜像为 `ct-mailbox950-full-statistics-bypass-bb7f170/`，FIT SHA-256 `7776978ce0b866e513177c9b5100dcb2e0dc6ad7afd752280821f00af7169128`。
+
+同一 Mac 的默认 TCP 单流 20 秒顺序对照如下，均确认 en0/en6 物理路径：
+
+| 顺序 / NPU | 上行 Mbps | 重传 | 整机 CPU 忙率 |
+|---|---:|---:|---:|
+| A：`bb7f170` 源码统计 | 607 | 40 | 6.75% |
+| B：同布局完整统计旁路 | 1292 | 48 | 9.00% |
+| B：新连接复测 | 1121 | 16 | 7.76% |
+| A：回切相同源码镜像 | 710 | 25 | 5.50% |
+
+旁路启动 ID 为 `8958320f-bb0e-48a1-9e66-4a798aad9910`，回切为 `f459d8a4-edda-4b16-85f8-a35bc7067a8e`。完整统计块的开销已通过同布局和回切对照定位；下一候选复用 RX 包头长度并精简统计加法调用，保留 GET 2 每包即时更新。
+
+
+### 包头复用和内联候选的实机回退
+
+独立提交 `8abd4bc` 复用 RX header、化简 overhead 为 `header+2`，并内联计数更新。普通 type0 路径从 572 降至 534 条指令，type1/15 分别减 46 条；64 个 DATA/BSS 符号一致，统计更新值、时点和写顺序一致。5485 项原厂比较、1574 项 guards、三个八核启动及 28 次精确副作用比较全部通过，报告为 `build/npu-rx-inline-helper-bb7f170/build/statistics-review.json`。
+
+该候选 RAM FIT `ecabb8d80bc475eaa5eb814509a0abdb3404bcf4aafa9fe993278b96bea948f4` 的源码 code 为 19844 字节、SHA-256 `e4c8b930dd9d653bb320cb36fe0c8c639114a3465cfa035e493e38d2640085d2`。实际启动 `d8a09ea2-ab17-4e32-ad47-e13888d5cffc` 前后共 32 次 GET1、4 次 GET2 通过，统计回复均为 4680 字节，空闲 CPU 1.10%。默认 TCP 实测：
+
+| 方向 | 接收 Mbps | 重传 | 整机 CPU |
+|---|---:|---:|---:|
+| 上行 | 444 | 49 | 5.08% |
+| 下行 | 1891 | 0 | 3.07% |
+| 上行新连接 | 362 | 48 | 5.68% |
+
+该源码候选减少指令但上行低于此前 607/710 Mbps 基线，因此主线先记录试验提交 `d87ef80`，随后以 `7e6252b` 撤回。实机恢复保留全部统计的 `bb7f170` 载荷和 IFC57，继续使用 FIT `ccd31f6d…`。本轮接受的是完整统计块造成吞吐差距的同布局对照结论；下一项优化需检查实际 SRAM 访问延迟和代码布局对吞吐的影响，并再次往返对照。完整候选成绩在 `build/private-ram-trials/ct-mailbox950-npu-header-inline/board-acceptance.json`。
+
+恢复后的启动为 `0f65a5aa-f0e3-4161-bf09-0530de474377`，上行复测 487 Mbps、36 次重传、CPU 6.69%。这轮源码候选没有稳定的吞吐收益，继续保留原统计源码。恢复后 16 次 GET1、2 次 GET2 全部通过；WED 为 `state=3 error=0`，诊断模块及临时规则已清理，MTD 为空、默认网络为 en4。恢复验收记录在 `build/private-ram-trials/ct-mailbox950-npu-115cc65/restored-final-acceptance.json`。
+
 ## 下一批验收
 
-1. 继续收窄 [短包 CPU 旁路](ack-ppe-reason.md) 的根因。57/58 字节入口分流已有可逆对照；下一步关联同一硬件帧的中间描述符、BM/token、真实 TXP 长度、72 字节解析窗口和归还次数，再以完整交付、重传、稳定期 ACK 入 Linux 数及相对空闲 CPU 验收。
+1. 继续收窄 [短包 CPU 旁路](ack-ppe-reason.md) 的根因。57/58 字节入口分流已有可逆对照；首71已抓到完整 WA0 消息先归还 12 个 token0，真实 TXP 此时仍为非零 token，随后重放两个正常尾包。下一步定位 radio/WED 的 TXFREE 生产入口及前两条 TX 的尾部状态，再以完整交付、重传、稳定期 ACK 入 Linux 数及相对空闲 CPU 验收。
 2. PonWrt host mailbox 发布顺序和容量已修复，正式 GET 1/2/9 已完成实机验收。UDP 准入已定位到混合二层/路由路径先被 bridge flowtable 持有，隔离 tuple 改由 inet 接管后双向 BND。继续收窄常驻 RX 统计带来的上行开销，并验收长分片资源恢复和两台 Wi-Fi 设备间转发。
 3. 桥诊断 selector 0 已在真实 DMA 请求中得到完整串口输出；selector 1 保持离线验证，selector 2 真实生产与释放链已实现但未接 hart7。下一项为后续分片拼接、一般隧道转发、FE 初始化及资源所有权验证。Wi-Fi SET 30 的早期启动隔离条件见 [专门记录](wifi-set30-validation.md)。原厂基线实机验收后再测试自定义指令。

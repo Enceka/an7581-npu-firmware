@@ -127,6 +127,119 @@ IFC56 候选 FIT 为 `b6558ebdbf690bc01efc096e57fee8c04d411d990e37a681fd1ca116a2
 
 恢复镜像同时集成 NPU `5cb5ba7`，FIT 为 `e5e8c987d3d84bfd38bfaf79cd427f118a450aa4d896e8c169cf40fe519e5e06`，boot ID `f18a1d36-97c2-4fb3-b968-e7d04f25fe1a`。新 tuple `55933 → 55932` 再次完成五阶段各 4000 包：20000 个唯一序号完整交付，无重复。正常长度中间窗口发放/归还均为 2000/2000，受保护的 71 字节窗口均为 0。临时规则删除后与原链一致；记录在 `build/ack-length-lab/1795588222748325000/` 和 `build/private-ram-trials/ct-mailbox949-npu-5cb5ba7/udp-restored-55932/`。
 
+### 首个 71 字节的 WA0 原始完成消息
+
+本次把异常入口缩小到**首个 71 字节报文触发的 TXFREE 内容异常**：CPU 收到的第一条 WA0 消息是完整、合法长度的 v0 TXFREE，里面连续报告 **12 个 token 0**；这时实际 71 字节 TXP 使用的仍是 **token 1926**。随后约 **102.224 ms**，WA0 再报告 `1926, 8192, 1925, 1924`，接收端收到首个 71 字节包，并再次收到预热阶段最后两个 72 字节包。
+
+因此，持续压测中后来出现的 token 0 复用已有明确的更早事件：**第一次短帧先带来 12 次零 token 回收；真实首帧的 TXP 尚未变成 token 0。** 首帧自身交付 1 次；此前已交付的两个尾包在这次事件中各重放 1 次。接下来的定位重点是首条异常 TXFREE 的生成与 WED 处理入口。
+
+#### 镜像、范围与证据
+
+- 板端 boot ID：`ed9b11dd-c45c-4346-b56c-dd962a3710d2`。
+- 诊断 IFC56 FIT：`build/private-ram-trials/ct-mailbox950-wa0-diagnostic-ifc56/`，SHA256 `468ac653564128c584e1677357d74c69b66307482593092775e48fb6bc3d043f`。
+- IFC57 配对 FIT SHA256：`27e8565d372d689ba0710710257d3211ed89db827768c0b4ea5bb364bd2dae4f`。两个 Image 只相差 IFC guard 的 `57→56` 一个字节；主 NPU 为 `bb7f170`，主机包含 949/950。
+- 临时诊断源码：PonWrt 独立 worktree `build/ponwrt-wa0-capture-71eac7e`，实现提交 `f039861`；本轮保留为诊断分支。
+- 设备启动与网络测试由主代理统一执行；本分析只读本地抓取文件。
+- 主证据目录：`build/wa0-capture/board-ifc56-first71/`。
+- 原始二进制：`phase-1-wa0.bin`，6688 字节；完整解码：`phase-1-wa0-decoded.json`；TXP 关联：`first-short-analysis.json`。
+- `result.json`、`receive-events.json`、`warm.log`、`phase-1-before.log`、`phase-1-after.log`、`phase-1-live-tx.log` 保存计数、发送和交付序号、状态与 48 条 live TX 快照。
+
+测试先发送 3000 个 72 字节以建立 BND，暂停并采样；随后 arm WA0 捕获，只发送 **1 个 71 字节**，等待并 stop。因为 free-token/BM-return 已超过预期，runner 立即结束，后续 8/64 包未发送。精确五元组临时 nft 规则已恢复，接收线程无错误。
+
+#### 正常 72 字节校准
+
+同一诊断模块的 IFC57 校准在 `build/wa0-capture/board-ifc57-72-echo/`：
+
+| 阶段 | 发送/唯一交付 | WA0 条目 | 硬件 token | token 0 | 长度/计数 |
+| --- | ---: | ---: | --- | ---: | --- |
+| 单包 | 1/1 | 3 | 1787 一次 | 0 | WDMA/issue/tokenfree/BMreturn 均 +1 |
+| 8 包 | 8/8 | 5 | 1788–1795 各一次 | 0 | 四项均 +8 |
+| 64 包 | 64/64 | 60 | 1796–1859 各一次 | 0 | 四项均 +64 |
+
+所有 v0 token 数量与 raw 长度一致；无 full、无截断；单条 capture 最长 4.601 µs。软件 token 8192/8193 可与硬件 token 合并在同一 v0 消息中。其他 40 字节 WA0 消息为 TXS（packet type 0），单独归类。实际 `buf_offset=0`。该校准确立了此 CPU 消费点可直接看到硬件 token 完成消息。
+
+#### 首个 71 字节的时间线
+
+下表使用设备 `ktime_get_ns`；host 接收时间另列，两个时钟只在各自序列内比较。
+
+| 设备时间（秒） | 事件 | 关键值 |
+| --- | --- | --- |
+| 170.61（状态采样） | 短帧前稳定状态 | BM issued=5015，BM returned/tokenfree=2969，WDMA1 processed=2969；TX1 DIDX=651 |
+| 170.802539906 | arm | 新捕获，首条不会被覆盖 |
+| 170.883660207–170.883663807 | **第 0 条 WA0** | v0 count=12，**12 个 token 0**；issued=5016，returned/tokenfree=2981，processed=2970，TX1 DIDX=652 |
+| 170.88 起，48 条 live TX snapshot | 真实短帧 TXP | 48/48 稳定；token=TXP token=1926，Ethernet71/IP57/UDP37，nbuf=1；无 token0 TXP |
+| 170.985668396–170.985672436 | 第 1 条 WA0 | 40 字节 TXS；issued/returned/tokenfree/processed 不变 |
+| 170.985884680–170.985888120 | **第 2 条 WA0** | v0 count=4，tokens=`[1926,8192,1925,1924]`；returned/tokenfree=2984，issued=5016、processed=2970 |
+| 171.250753804 | stop | count=3，full=0，truncated=0 |
+| 171.43（状态采样） | 最终稳定状态 | 四项差值：processed +1、issued +1、tokenfree +15、BM returned +15 |
+
+第一条零 token 完成到实际 token1926 的完成间隔为 **102.224473 ms**。第 0 条被 CPU 捕获时，硬件 BM-return 和 free-token 已增加 12；记录点在 `rx_check`、`mt76_token_release` 之前。该 12 次回收已经发生在 WED 侧。
+
+完整环信息也吻合消息消费顺序：第 0/1/2 条分别消耗 WA0 slot 200/201/202；tail 201/202/203，host DIDX 和 middle DIDX 为 201/202/203。middle CIDX 的低 16 位为 199/200/201，高 16 位 shadow 为 201/202/203。三条的 TX1 middle DIDX 均为 652，短帧后没有新增硬件 TX 提交。
+
+#### 第一条消息的独立字节核对
+
+第一条 raw 消息完整 32 字节：
+
+```text
+20 00 0c c0 00 00 00 00
+00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00
+```
+
+独立核对没有依赖 JSON decoder 的字段解释：
+
+- WA0 descriptor control=`0xc0200000`，DMA `SD_LEN0=32`。
+- capture `length=32`、`captured=32`，record flags=0，完整消息且未截断。
+- raw `rx_byte_cnt=0x0020=32`。
+- raw `ctrl=0xc00c`：packet type=`0x18=24`，与 `PKT_TYPE_TXRX_NOTIFY_V0` 相同。
+- 原 `mt7915/mac.h` 的 `MT_TX_FREE_MSDU_CNT_V0=GENMASK(6,0)`；`0xc00c & 0x7f = 12`。
+- `struct mt76_connac_tx_free` 固定头 8 字节，随后是 12 个 little-endian u16：`8 + 12×2 = 32`，与 DMA 长度、capture 长度、wire byte_count 四方相同。
+- 第二个 word `txd=0`；后续 24 字节全部为零，严格解析为 12 个 token0。
+
+第二条 TXFREE raw 为：
+
+```text
+10 00 04 c0 00 00 00 00 86 07 00 20 85 07 84 07
+```
+
+同样满足 `8 + 4×2 = 16`。token little-endian 分别为 1926、8192、1925、1924。
+
+#### 真实 TXP 与交付序号
+
+首帧 TX1 slot651 的 raw descriptor：
+
+```text
+8213c300,804c4047,82543000,000000c1
+```
+
+对应 header 地址 `0x8213c300`、payload `0x82543000`，`SD_LEN0=76`（32 TXD+44 TXP），`SD_LEN1=71`。TXP flags=0、token1926、nbuf1、buffer0 `0x82543000`、length71。payload 内嵌 `phase=1,seq=3000`，IPv4 total57，UDP length37。
+
+48 条 live snapshot 均稳定，并始终保留这条 token1926 的真实短帧。短帧前的 `warm.log` 与 `phase-1-before.log` 还能看到 token1925、长度72、`phase=0,seq=2999`。因此随后完成消息中的 token1925 可直接与预热最后一包对应；token1924 与倒数第二包按连续 token/sequence 对应。
+
+接收端单调时钟相对首71发送时刻：
+
+| payload 标记 | 首次交付 | 本次事件中的交付 | 最终次数 |
+| --- | ---: | ---: | ---: |
+| 预热 phase0 seq2998，Ethernet72 | -771.242 ms | +103.982 ms | **2** |
+| 预热 phase0 seq2999，Ethernet72 | -768.139 ms | +103.831 ms | **2** |
+| 首帧 phase1 seq3000，Ethernet71 | — | +103.650 ms | **1** |
+
+初次校准的 3000 个预热序号均存在；最终预热 received=3002、unique=3000，新增的 2 份都来自 seq2998/2999。短帧 received=unique=1。
+
+这也解释 15 次硬件回收的构成：**12 个零 token + 3 个实际硬件 token（1926/1925/1924）**，另有一个软件 token8192。整体 +15 的表象中，12 个零 token 完成是最早异常；后续两个尾包重放和它们的完成单独可见。
+
+#### 本轮形成的定位边界
+
+- 准入、BND 和首帧真实 TXP 已正确建立；首71使用非零 token1926。
+- 异常首先出现在 WA0 原始 TXFREE 内容，且 WED 的 tokenfree/BMreturn 在 CPU 解析前已同步增加。
+- 持续发送时的 token0复用发生在这次零token回收之后；本次单包触发窗口内尚未出现 token0 TXP。
+- 两个先前已交付的正常72尾包被重放，时间紧邻正常 token completion；该现象为后续查阅 Wi-Fi/WED TXFREE 生成与短帧处理提供了第二个抓点。
+- 下一步对照应围绕首条异常 TXFREE 的生产侧：跟踪 radio/WED 输入边界的同一 WA0 buffer、短帧对应的 TX descriptor/TXP，以及此前两条提交的尾部状态。当前 12 零 token 消息本身格式完整，直接针对长度/格式错误导致的虚假ID生成排查。
+
+本轮已结束 IFC56 首帧试验；主代理恢复 IFC57 正式组合并执行性能回归。诊断捕获源码与镜像保留在独立工作树和 build 目录。
+
 ## 原始记录
 
 工作区 `build/ack-reason-lab/trial-{0,1,2}` 保存了端点 JSON、接口增量、路由以及 `before/active-2/active-8/active-15/after` 快照。诊断 FIT SHA-256 为 `e99b07612f088f2b593cf6c89bb7c382f0ddb1419ab39e0f1e8b0535c84d4dca`，从 RAM 引导，NAND 禁用。启动工具的末尾符号检查退出后，又用串口取得的固定 SSH 公钥逐项复核板型、空 MTD、重建载荷加载信息、WED `state=3 irq_ready=1 error=0` 和诊断入口；三次测试期间均为同一 boot ID `2b6426cd-9ba7-4320-82c2-918d5acccc10`。此次仅提交诊断结果，未改量产固件。
