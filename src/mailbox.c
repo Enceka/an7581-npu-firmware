@@ -44,8 +44,10 @@
 #define NPU_WIFI_RX_CPU_INDEX_OFFSET 8u
 #define NPU_WIFI_RX_CPU_INDEX_INITIAL 767u
 #define NPU_WIFI_LAST_RATE_ID 1u
+#define NPU_WIFI_RX_STATISTICS_ID 2u
 #define NPU_WIFI_DBG_COUNTER_ID 3u
 #define NPU_WIFI_WCID_DBG_COUNTER_ID 5u
+#define NPU_WIFI_SRAM_DIAGNOSTIC_ID 9u
 #define NPU_WIFI_FAST_FLAG 0x3e9037c9u
 #define NPU_WIFI_STATS_ENABLE 4u
 #define NPU_WIFI_STATS_POLL 4u
@@ -64,6 +66,7 @@
 #define WIFI_COUNTED_PARSE 1u
 #define WIFI_COUNTED_BA 2u
 #define WIFI_COUNTED_TDMA 4u
+#define WIFI_COUNTED_RX_STATISTICS 8u
 #define NPU_WIFI_STATS_TDMA_FULL 252u
 #define NPU_WIFI_STATS_TDMA_SUBMIT 316u
 #define NPU_WIFI_STATS_FREE_ID 4u
@@ -184,6 +187,10 @@ static struct npu_registered_buffer {
     uint16_t length;
 } registered_buffers[NPU_HART_COUNT][NPU_MBOX_HOST_SLOTS];
 static struct npu_wifi_message_state wifi_state;
+static volatile uint32_t wifi_rx_statistics_channels[4][16][2];
+static volatile uint8_t wifi_rx_statistics_flags[2][16];
+static volatile uint32_t wifi_rx_statistics_totals[4][2];
+static volatile uint32_t wifi_rx_statistics_lanes[2][256][2];
 static volatile uint16_t wifi_rx_error_retries;
 static struct npu_mailbox_snapshot mailbox_snapshots[NPU_HART_COUNT];
 
@@ -365,6 +372,9 @@ void npu_wifi_memory_init(void)
     if (wifi_pool_base != 0u)
         return;
     wifi_rx_error_retries = 3u;
+    for (uint32_t selector = 0u; selector < 2u; ++selector)
+        for (uint32_t channel = 0u; channel < 16u; ++channel)
+            wifi_rx_statistics_flags[selector][channel] = UINT8_MAX;
     npu_mmio_write8(NPU_WIFI_FAST_FLAG, 0u);
     for (uint32_t offset = 0u; offset < NPU_SRAM_SIZE; offset += 4u)
         npu_mmio_write32(NPU_SRAM_START + offset, 0u);
@@ -1233,6 +1243,45 @@ static enum npu_wifi_rx_work_result wifi_rx_ba_receive(uintptr_t ba, uint32_t se
     return result;
 }
 
+static void wifi_rx_statistics_add(volatile uint32_t counter[2], uint32_t increment)
+{
+    uint32_t previous = counter[0];
+    counter[0] += increment;
+    counter[1] += counter[0] < previous;
+}
+
+static void wifi_rx_statistics_record(uint32_t selector, uint32_t rxd1, uint32_t rxd2,
+                                       uint32_t length, struct npu_wifi_rx_route *route)
+{
+    if (route->counted_stages & WIFI_COUNTED_RX_STATISTICS)
+        return;
+    uint32_t header = wifi_rx_header_length(rxd1);
+    if ((rxd1 & NPU_WIFI_RXD_GROUP4_PRESENT) == 0u)
+        header -= 16u;
+    uint32_t overhead = header + ((rxd1 & NPU_WIFI_RXD_GROUP4_PRESENT) != 0u ? 2u : 18u);
+    if (length < overhead)
+        return;
+    route->counted_stages |= WIFI_COUNTED_RX_STATISTICS;
+    uint32_t bytes = length - overhead;
+    uint32_t type = rxd2 & 0x3fu;
+    uint32_t channel = (type & 0x30u) != 0u ? type - 16u : type;
+    if (channel <= 15u) {
+        wifi_rx_statistics_add(wifi_rx_statistics_channels[selector][channel], 1u);
+        wifi_rx_statistics_add(wifi_rx_statistics_channels[selector + 2u][channel], bytes);
+        wifi_rx_statistics_flags[selector][channel] = type;
+    }
+    if (type == 1u || type == 15u) {
+        wifi_rx_statistics_add(wifi_rx_statistics_totals[selector], 1u);
+        wifi_rx_statistics_add(wifi_rx_statistics_totals[selector + 2u], bytes);
+    }
+    uint32_t lane = rxd1 & 0xffu;
+    if (lane < 128u) {
+        lane += selector * 128u;
+        wifi_rx_statistics_add(wifi_rx_statistics_lanes[0][lane], 1u);
+        wifi_rx_statistics_add(wifi_rx_statistics_lanes[1][lane], bytes);
+    }
+}
+
 static enum npu_wifi_rx_work_result wifi_rx_route_classified(uint32_t selector,
                                                              const struct npu_wifi_rx_packet *packet,
                                                              struct npu_wifi_rx_route *route,
@@ -1243,6 +1292,8 @@ static enum npu_wifi_rx_work_result wifi_rx_route_classified(uint32_t selector,
     npu_io_fence();
     uint32_t rxd1 = npu_mmio_read32(packet->address + 4u);
     uint32_t rxd2 = npu_mmio_read32(packet->address + 8u);
+    if (wifi_rx_test_noba == 0u)
+        wifi_rx_statistics_record(selector, rxd1, rxd2, packet->length, route);
     if ((rxd2 & NPU_WIFI_RXD_ERROR) != 0u) {
         wifi_stats_stage(selector, NPU_WIFI_STATS_RXD_ERROR, route, WIFI_COUNTED_PARSE);
         goto host;
@@ -1916,6 +1967,82 @@ static uint32_t wifi_debug_counter_handler(uint32_t function_id, uint32_t comman
     return 1u;
 }
 
+static uint32_t wifi_rx_statistics_handler(uint32_t function_id, uint32_t command_address,
+                                            uint32_t length, uint32_t *result)
+{
+    (void)function_id;
+    (void)result;
+    if (length < 0x1250u)
+        return 0u;
+    for (uint32_t group = 0u; group < 4u; ++group)
+        for (uint32_t channel = 0u; channel < 16u; ++channel)
+            for (uint32_t half = 0u; half < 2u; ++half)
+                npu_mmio_write32(command_address + 0x10u + group * 128u + channel * 8u + half * 4u,
+                                  wifi_rx_statistics_channels[group][channel][half]);
+    for (uint32_t group = 0u; group < 2u; ++group)
+        for (uint32_t channel = 0u; channel < 16u; ++channel)
+            npu_mmio_write8(command_address + 0x210u + group * 16u + channel,
+                            wifi_rx_statistics_flags[1u - group][channel]);
+    for (uint32_t group = 0u; group < 4u; ++group)
+        for (uint32_t half = 0u; half < 2u; ++half)
+            npu_mmio_write32(command_address + 0x230u + group * 8u + half * 4u,
+                              wifi_rx_statistics_totals[group][half]);
+    for (uint32_t kind = 0u; kind < 2u; ++kind)
+        for (uint32_t lane = 0u; lane < 256u; ++lane)
+            for (uint32_t half = 0u; half < 2u; ++half)
+                npu_mmio_write32(command_address + 0x250u + kind * 2048u + lane * 8u + half * 4u,
+                                  wifi_rx_statistics_lanes[kind][lane][half]);
+    return 1u;
+}
+
+static bool sram_diagnostic_text(const char *text)
+{
+    while (*text != '\0') {
+        uint32_t remaining = 4096u;
+        while (!npu_console_try_putc(*text)) {
+            if (--remaining == 0u)
+                return false;
+        }
+        ++text;
+    }
+    return true;
+}
+
+static bool sram_diagnostic_word(uint32_t value)
+{
+    char text[9];
+    for (uint32_t digit = 0u; digit < 8u; ++digit, value <<= 4u)
+        text[digit] = "0123456789abcdef"[value >> 28u];
+    text[8] = '\0';
+    return sram_diagnostic_text(text);
+}
+
+static uint32_t wifi_sram_diagnostic_handler(uint32_t function_id, uint32_t command_address,
+                                             uint32_t length, uint32_t *result)
+{
+    (void)function_id;
+    (void)result;
+    if (length < 12u)
+        return 0u;
+    if (!sram_diagnostic_text("base=") || !sram_diagnostic_word(NPU_SRAM_START) ||
+        !sram_diagnostic_text(" total=") || !sram_diagnostic_word(NPU_SRAM_SIZE) ||
+        !sram_diagnostic_text(" used=") || !sram_diagnostic_word(sram_used) ||
+        !sram_diagnostic_text("\r\n"))
+        goto done;
+    for (uint32_t index = 0u; index < NPU_SRAM_RECORD_COUNT; ++index) {
+        if (sram_records[index].address == 0u)
+            break;
+        if (!sram_diagnostic_text("index=") || !sram_diagnostic_word(index) ||
+            !sram_diagnostic_text(" type=") || !sram_diagnostic_word(sram_records[index].id) ||
+            !sram_diagnostic_text(" base=") || !sram_diagnostic_word(sram_records[index].address) ||
+            !sram_diagnostic_text("\r\n"))
+            break;
+    }
+done:
+    npu_mmio_write32(command_address + 8u, 0u);
+    return 1u;
+}
+
 static uint16_t dispatch_shared_slot(uint32_t parameter, uint16_t length)
 {
     return (uint16_t)npu_mbox_dispatch_shared(parameter, length, 0);
@@ -2254,8 +2381,10 @@ void npu_mailbox_init(void)
         npu_mbox_register(1u, function_id, wifi_empty_set_handler);
     npu_mbox_register(3u, 0u, wifi_empty_query_handler);
     npu_mbox_register(3u, NPU_WIFI_LAST_RATE_ID, wifi_last_rate_handler);
+    npu_mbox_register(3u, NPU_WIFI_RX_STATISTICS_ID, wifi_rx_statistics_handler);
     npu_mbox_register(3u, NPU_WIFI_DBG_COUNTER_ID, wifi_debug_counter_handler);
     npu_mbox_register(3u, NPU_WIFI_WCID_DBG_COUNTER_ID, wifi_debug_counter_handler);
+    npu_mbox_register(3u, NPU_WIFI_SRAM_DIAGNOSTIC_ID, wifi_sram_diagnostic_handler);
     npu_mbox_register(3u, NPU_WIFI_RXDESC_BASE_ID, wifi_rxdesc_base_handler);
     npu_mbox_register(3u, 6u, wifi_empty_query_handler);
     npu_mbox_register(3u, 7u, wifi_empty_query_handler);

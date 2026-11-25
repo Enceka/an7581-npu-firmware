@@ -678,6 +678,182 @@ class FirmwarePair:
                 expected_ring = initial_ring[:8] + struct.pack('<I', 767) + initial_ring[12:]
                 assert trace.cpu.mem_read(payload, len(expected_ring)) == expected_ring
 
+    def wifi_statistics_reply(self, stock, rebuilt, selector=0, synchronous=True):
+        message = struct.pack('<II', 0xa5000030 | selector, 2) + b'\xa5' * (0x1250 - 8)
+        globals_before = [bytes(trace.cpu.mem_read(GLOBAL, 0x8000)) for trace in (stock, rebuilt)]
+        for trace, irq in ((stock, CODE + 0x2a3c), (rebuilt, self.symbols['npu_mailbox_interrupt'])):
+            trace.cpu.mem_write(COMMAND, message + b'GET2-T A I L!!!!')
+            trace.registers[trace.slot + 4] = len(message)
+            trace.registers[trace.slot + 12] = int(synchronous)
+            trace.outbound_reads = 0
+            trace.mmio.clear()
+            trace.call(irq, 8, step_limit=100000)
+            assert trace.cpu.mem_read(COMMAND + len(message), 16) == b'GET2-T A I L!!!!'
+        assert stock.mmio == rebuilt.mmio
+        responses = [bytes(trace.cpu.mem_read(COMMAND, len(message))) for trace in (stock, rebuilt)]
+        assert responses[0] == responses[1], [(hex(index), original, replacement)
+                                             for index, (original, replacement) in enumerate(zip(*responses))
+                                             if original != replacement][:30]
+        assert responses[0][:16] == message[:16]
+        for trace, before in zip((stock, rebuilt), globals_before):
+            after = bytearray(trace.cpu.mem_read(GLOBAL, 0x8000))
+            if not trace.stock:
+                snapshot = self.symbols['mailbox_snapshots'] - GLOBAL
+                after[snapshot:snapshot + 20] = before[snapshot:snapshot + 20]
+            assert after == before
+        return responses[0]
+
+    def wifi_statistics_seed(self, stock, rebuilt):
+        channel_bases = (GLOBAL + 0x35b0, GLOBAL + 0x3690, GLOBAL + 0x2df8, GLOBAL + 0x2ea0)
+        total_bases = (GLOBAL + 0x2f40, GLOBAL + 0x3660, GLOBAL + 0x3658, GLOBAL + 0x2f68)
+        lane_bases = (GLOBAL + 0x1e50, GLOBAL + 0x1650)
+        for trace in (stock, rebuilt):
+            for group in range(4):
+                channels = channel_bases[group] if trace.stock else self.symbols['wifi_rx_statistics_channels'] + group * 128
+                for lane in range(16):
+                    trace.cpu.mem_write(channels + lane * 8, struct.pack('<II', 0xffffffff, 0xffffffff - group))
+                totals = total_bases[group] if trace.stock else self.symbols['wifi_rx_statistics_totals'] + group * 8
+                trace.cpu.mem_write(totals, struct.pack('<II', 0xffffffff, 0xffffffff - group))
+            for group in range(2):
+                flags = GLOBAL + (0x3730, 0x358c)[group] if trace.stock else self.symbols['wifi_rx_statistics_flags'] + group * 16
+                trace.cpu.mem_write(flags, bytes(range(group * 16, group * 16 + 16)))
+                lanes = lane_bases[group] if trace.stock else self.symbols['wifi_rx_statistics_lanes'] + group * 2048
+                for lane in range(256):
+                    trace.cpu.mem_write(lanes + lane * 8, struct.pack('<II', 0xffffffff, 0xffffffff - group))
+
+    def wifi_statistics(self, selector, synchronous, seeded):
+        stock, rebuilt = self.make(status=int(synchronous))
+        stock.cpu.mem_write(GLOBAL, self.stock_data)
+        stock.word(STOCK_GP - 0x728, CODE + 0x2804)
+        rebuilt.call(self.symbols['npu_mailbox_init'])
+        if seeded:
+            self.wifi_statistics_seed(stock, rebuilt)
+        for trace in (stock, rebuilt):
+            trace.semaphore_granted = False
+        self.wifi_statistics_reply(stock, rebuilt, selector, synchronous)
+        if not seeded:
+            for length in (8, 12, 0x250, 0x124f):
+                message = struct.pack('<II', 0x3f, 2) + b'\xce' * (0x1250 - 8)
+                rebuilt.cpu.mem_write(COMMAND, message)
+                assert rebuilt.call(self.symbols['npu_mbox_dispatch_shared'], 0, length, 0) == 0
+                assert rebuilt.cpu.mem_read(COMMAND, len(message)) == message
+
+    def wifi_statistics_short(self, selector, group4, length):
+        stock, rebuilt, bases = self.wifi_rx_rings(2, (1, 0), (768, 768), True)
+        self.wifi_statistics_seed(stock, rebuilt)
+        old_id = 0 if selector else 768
+        source = COMMAND | ((HOST_RX_SOURCE + old_id * 2048) & 0x3fffffff)
+        rebuilt.cpu.mem_map(source, 0x1000)
+        rebuilt.cpu.mem_write(source, struct.pack('<5I', length, int(group4) << 14, 1, 0, 0))
+        rebuilt.word(bases[selector] + 4, 0xc0000000 | length << 16)
+        before = bytes(rebuilt.cpu.mem_read(GLOBAL, 0x8000))
+        assert rebuilt.call(self.symbols['npu_wifi_rx_take_single'], selector, FIXTURE) == 1
+        assert rebuilt.call(self.symbols['npu_wifi_rx_route_single'], selector, FIXTURE, FIXTURE + 8) == 1
+        for name, size in (('wifi_rx_statistics_channels', 512), ('wifi_rx_statistics_flags', 32),
+                           ('wifi_rx_statistics_totals', 32), ('wifi_rx_statistics_lanes', 4096)):
+            offset = self.symbols[name] - GLOBAL
+            assert rebuilt.cpu.mem_read(self.symbols[name], size) == before[offset:offset + size]
+
+    def wifi_sram_diagnostic(self, selector, synchronous, cold, uart_ready=True, records=None, stop_after=None, recorded_count=None):
+        stock, rebuilt = self.make(status=int(synchronous))
+        stock.cpu.mem_write(GLOBAL, self.stock_data)
+        stock.word(STOCK_GP - 0x728, CODE + 0x2804)
+        rebuilt.call(self.symbols['npu_mailbox_init'])
+        for trace in (stock, rebuilt):
+            trace.semaphore_indices = (18, 28, 29, 30)
+        if cold:
+            self.init_wifi_memory(stock, rebuilt, 0x10, 0)
+        else:
+            for trace in (stock, rebuilt):
+                trace.cpu.mem_map(SRAM, SRAM_SIZE)
+        console = 0x1fbf0000
+        output = bytearray()
+        polls = []
+        stock_messages = []
+
+        def stock_log(cpu, address, size, context):
+            stock_messages.append(tuple(cpu.reg_read(register) for register in
+                                        (UC_RISCV_REG_A1, UC_RISCV_REG_A2, UC_RISCV_REG_A3)))
+
+        stock.cpu.hook_add(UC_HOOK_CODE, stock_log, begin=CODE + 0x3664, end=CODE + 0x3664)
+
+        def uart_read(cpu, offset, size, context):
+            assert offset == 0x14 and size == 4
+            polls.append(offset)
+            return 0x20 if uart_ready and (stop_after is None or len(output) < stop_after) else 0
+
+        def uart_write(cpu, offset, size, value, context):
+            assert offset == 0 and size == 4 and 0 <= value <= 255
+            output.append(value)
+
+        def wrong_read(cpu, offset, size, context):
+            raise AssertionError(('SRAM diagnostic internal UART read', offset, size))
+
+        def wrong_write(cpu, offset, size, value, context):
+            raise AssertionError(('SRAM diagnostic internal UART write', offset, size, value))
+
+        rebuilt.cpu.mmio_map(console, 0x1000, uart_read, None, uart_write, None)
+        rebuilt.cpu.mmio_map(TIMER, 0x1000, wrong_read, None, wrong_write, None)
+        if records is not None:
+            table = b''.join(struct.pack('<H2xI', kind, address) for kind, address in records)
+            stock.cpu.mem_write(GLOBAL + 0x2abc, table)
+            count = len(records) if recorded_count is None else recorded_count
+            stock.word(GLOBAL + 0x2aac, count)
+            rebuilt.cpu.mem_write(self.symbols['sram_records'], table)
+            rebuilt.word(self.symbols['sram_record_count'], count)
+        for trace in (stock, rebuilt):
+            trace.semaphore_granted = False
+        message = struct.pack('<5I', 0xa5000030 | selector, 9, 0xdeadbeef, 0xcafefeed, 0xa5a5a5a5)
+        for trace in (stock, rebuilt):
+            trace.cpu.mem_write(COMMAND, message)
+            trace.registers[trace.slot + 4] = len(message)
+            trace.registers[trace.slot + 12] = int(synchronous)
+            trace.outbound_reads = 0
+            trace.mmio.clear()
+        globals_before = [bytes(trace.cpu.mem_read(GLOBAL, 0x8000)) for trace in (stock, rebuilt)]
+        sram_before = [bytes(trace.cpu.mem_read(SRAM, SRAM_SIZE)) for trace in (stock, rebuilt)]
+        stock.call(CODE + 0x2a3c, 8, step_limit=200000)
+        rebuilt.call(self.symbols['npu_mailbox_interrupt'], 8, step_limit=200000)
+        assert stock.mmio == rebuilt.mmio
+        for trace, before, sram in zip((stock, rebuilt), globals_before, sram_before):
+            assert trace.cpu.mem_read(COMMAND, len(message)) == message[:8] + bytes(4) + message[12:]
+            after = bytearray(trace.cpu.mem_read(GLOBAL, 0x8000))
+            if not trace.stock:
+                snapshot = self.symbols['mailbox_snapshots'] - GLOBAL
+                after[snapshot:snapshot + 20] = before[snapshot:snapshot + 20]
+            assert after == before, (trace.stock, [(hex(GLOBAL + index), prior, current)
+                                                  for index, (prior, current) in enumerate(zip(before, after))
+                                                  if prior != current])
+            assert trace.cpu.mem_read(SRAM, SRAM_SIZE) == sram
+        used = struct.unpack('<I', rebuilt.cpu.mem_read(self.symbols['sram_used'], 4))[0]
+        messages = [(SRAM, SRAM_SIZE, used)]
+        records = struct.iter_unpack('<H2xI', rebuilt.cpu.mem_read(self.symbols['sram_records'], 100 * 8))
+        for index, (kind, address) in enumerate(records):
+            if address == 0:
+                break
+            messages.append((index, kind, address))
+        assert stock_messages == messages
+        if uart_ready:
+            expected = f'base={SRAM:08x} total={SRAM_SIZE:08x} used={used:08x}\r\n'
+            records = struct.iter_unpack('<H2xI', rebuilt.cpu.mem_read(self.symbols['sram_records'], 100 * 8))
+            for index, (kind, address) in enumerate(records):
+                if address == 0:
+                    break
+                expected += f'index={index:08x} type={kind:08x} base={address:08x}\r\n'
+            assert output == expected.encode()[:stop_after], (output, expected)
+            assert len(polls) == len(output) + (4096 if stop_after is not None else 0)
+        else:
+            assert output == b''
+            assert len(polls) == 4096
+        if not cold:
+            for length in (8, 9, 11):
+                rebuilt.cpu.mem_write(COMMAND, message)
+                assert rebuilt.call(self.symbols['npu_mbox_dispatch_shared'], 0, length, 0) == 0
+                assert rebuilt.cpu.mem_read(COMMAND, len(message)) == message
+        rebuilt.cpu.mem_write(COMMAND, struct.pack('<4I', 0x30, 1, 0xdeadbeef, 0xcafefeed))
+        assert rebuilt.call(self.symbols['npu_mbox_dispatch_shared'], 0, 16, 0) == 1
+        assert rebuilt.cpu.mem_read(COMMAND + 8, 8) == struct.pack('<II', 0xde, 0xd05)
+
     def wifi_counters(self, selectors, synchronous, used=0, records=(), cold=False, function_id=3):
         stock, rebuilt = self.make(status=int(synchronous))
         stock.cpu.mem_write(GLOBAL, self.stock_data)
@@ -1249,10 +1425,11 @@ class FirmwarePair:
                 counters = tuple(struct.unpack('<I', trace.cpu.mem_read(base + offset, 4))[0]
                                  for offset in (52, 76, 84))
                 assert counters == expected, (trace.stock, selector, counters, expected)
+            self.wifi_statistics_reply(stock, rebuilt, selector)
 
         return compare
 
-    def wifi_rx_route(self, selector, behavior, header_groups=0):
+    def wifi_rx_route(self, selector, behavior, header_groups=0, rxtype=0, station_id=None, statistics_overflow=False):
         fast = not behavior.startswith('normal_') and behavior != 'ba_pending'
         limited = behavior == 'limited'
         disabled = behavior in ('disabled', 'host_full', 'release_retry')
@@ -1301,12 +1478,14 @@ class FirmwarePair:
         stock.cpu.mem_write(GLOBAL + 0x35C9, b'\x00')
         rxd1 = 0 if behavior.removeprefix('normal_') == 'untranslated' else 1 << 14
         rxd1 |= sum(1 << bit for index, bit in enumerate((11, 12, 13, 15)) if header_groups & 1 << index)
-        wcid = 0 if behavior == 'normal_no_wcid' else (151 if selector else 150)
+        wcid = station_id if station_id is not None else (0 if behavior == 'normal_no_wcid' else (151 if selector else 150))
         tid = 4 if not fast else 0
         rxd1 |= wcid
         errors = {'rxd_error_25': 1 << 25, 'rxd_error_28': 1 << 28, 'rxd_error_29': 1 << 29}
         error = errors.get(behavior.removeprefix('normal_'), 0)
-        rxd2 = (tid << 16) | error
+        rxd2 = (tid << 16) | error | rxtype
+        if statistics_overflow:
+            self.wifi_statistics_seed(stock, rebuilt)
         logs = ([], [])
 
         def record_write(cpu, access, address, size, value, log):
@@ -1354,6 +1533,7 @@ class FirmwarePair:
             rebuilt.blocked_semaphores.clear()
             rebuilt.cpu.mem_write(work_slot + 10, b'\x00')
         dropped = behavior in ('host_full', 'release_retry', 'tdma_full', 'normal_no_wcid')
+        dropped |= not fast and wcid == 0 and behavior not in ('normal_untranslated', 'normal_nondat') and not error
         assert rebuilt.call(route, selector, FIXTURE, route_state) == (2 if dropped else 1)
         hardware = behavior in ('tdma', 'tdma_full', 'force_last_zero', 'other_policy') or behavior == 'forced' and selector == 1
         parsed = not fast and not error and behavior != 'normal_nondat'
@@ -1374,9 +1554,8 @@ class FirmwarePair:
         if expected_counts is not None:
             compare_counts = self.wifi_rx_count_reader(stock, rebuilt, selector)
         ba_nodes = 0x52980000
-        for offset, value in ((0x3630, 21), (0x3648, 22), (0x363C, 24), (0x35C4, 25), (0x2E94, 29)):
+        for offset, value in ((0x3630, 21), (0x3648, 22), (0x363C, 24), (0x2E94, 29)):
             stock.word(GLOBAL + offset, value)
-        stock.cpu.mem_write(GLOBAL + 0x35C9, b'\x00')
         stock.cpu.mem_write(GLOBAL + 0x37CD, b'\x01')
         stock.semaphore_indices += (21, 22, 24, 25)
         rebuilt.semaphore_indices += (21,)
@@ -1449,6 +1628,11 @@ class FirmwarePair:
             assert logs[0] == logs[1], (selector, initial, step, logs)
             for log in logs:
                 log.clear()
+            if not isinstance(step, tuple) or step[0] != 'retry':
+                try:
+                    self.wifi_statistics_reply(stock, rebuilt, selector)
+                except AssertionError as error:
+                    raise AssertionError((selector, initial, step, error)) from error
 
         def control(function, value, step, fail_lock=False):
             if function in (4, 16):
@@ -1538,8 +1722,19 @@ class FirmwarePair:
                     rebuilt.blocked_semaphores.remove(21)
                     if expected_counts is not None:
                         rebuilt.blocked_semaphores.add(28)
-                        for _ in range(2):
+                        assert rebuilt.call(service, selector) == 0xFFFFFFFE
+                        statistics = tuple(bytes(rebuilt.cpu.mem_read(self.symbols[name], size))
+                                           for name, size in (('wifi_rx_statistics_channels', 512),
+                                                              ('wifi_rx_statistics_flags', 32),
+                                                              ('wifi_rx_statistics_totals', 32),
+                                                              ('wifi_rx_statistics_lanes', 4096)))
+                        for _ in range(3):
                             assert rebuilt.call(service, selector) == 0xFFFFFFFE
+                            assert statistics == tuple(bytes(rebuilt.cpu.mem_read(self.symbols[name], size))
+                                                       for name, size in (('wifi_rx_statistics_channels', 512),
+                                                                          ('wifi_rx_statistics_flags', 32),
+                                                                          ('wifi_rx_statistics_totals', 32),
+                                                                          ('wifi_rx_statistics_lanes', 4096)))
                         rebuilt.blocked_semaphores.remove(28)
                     compare(('retry', step))
                 stock.call(CODE + (0x7D40 if selector else 0x7A56), step_limit=200000)
@@ -2253,6 +2448,35 @@ def main():
     for case in chain_pressure:
         pair.wifi_rx_chain(*case)
     counts['wifi_rx_chain_pressure'] = len(chain_pressure)
+    statistics_cases = tuple(itertools.product((0, 1, 15), (False, True), (False, True)))
+    for case in statistics_cases:
+        pair.wifi_statistics(*case)
+    counts['wifi_rx_statistics'] = len(statistics_cases)
+    statistics_rx_cases = tuple(itertools.product(range(2), ('normal_disabled', 'normal_untranslated',
+                                                            'normal_rxd_error_25', 'normal_nondat'),
+                                                  (0, 1, 15, 16, 17, 31, 32, 47, 63), (127, 128)))
+    for selector, behavior, rxtype, station in statistics_rx_cases:
+        pair.wifi_rx_route(selector, behavior, rxtype=rxtype, station_id=station, statistics_overflow=True)
+    for selector, groups in itertools.product(range(2), range(16)):
+        pair.wifi_rx_route(selector, 'normal_untranslated', header_groups=groups, statistics_overflow=True)
+    for selector in range(2):
+        pair.wifi_rx_route(selector, 'tdma', statistics_overflow=True)
+    counts['wifi_rx_statistics_types_lanes_overflow'] = len(statistics_rx_cases) + 34
+    short_statistics = tuple(itertools.product(range(2), (False, True), (1, 11, 12, 41)))
+    for case in short_statistics:
+        pair.wifi_statistics_short(*case)
+    sram_diagnostic_cases = tuple(itertools.product((0, 1, 15), (False, True), (False, True)))
+    for case in sram_diagnostic_cases:
+        pair.wifi_sram_diagnostic(*case)
+    counts['wifi_sram_diagnostic'] = len(sram_diagnostic_cases)
+    diagnostic_records = (((1, SRAM), (2, 0), (3, SRAM + 16)),
+                          tuple((index + 1, SRAM + index * 16) for index in range(100)))
+    for records in diagnostic_records:
+        pair.wifi_sram_diagnostic(15, False, False, records=records, recorded_count=0)
+    counts['wifi_sram_diagnostic_records'] = len(diagnostic_records)
+    pair.wifi_sram_diagnostic(0, True, False, uart_ready=False)
+    for stop in (0, 1, 17):
+        pair.wifi_sram_diagnostic(0, True, False, stop_after=stop)
     retry_cases = (('producer', None, 4), ('producer', 0, None), ('producer', 1, 2),
                    ('producer', 256, None), ('producer', 257, 2), ('producer', 65535, 256),
                    ('scan', 0, None), ('scan', 1, 2), ('scan', 3, None), ('scan', 256, 257),
@@ -2283,6 +2507,9 @@ def main():
     result = {'passed': True, 'cases': counts, 'unicorn': __version__, 'stock_sha256': STOCK_DIGESTS['firmware'],
               'rebuild_only_cases': {'tunnel_slot_guards': tunnel_guards,
                                      'tunnel_reassembly_inputs_release': tunnel_reassembly_guards,
+                                     'wifi_statistics_truncated_reply': 4,
+                                     'wifi_statistics_short_frame_no_wrap': len(short_statistics),
+                                     'wifi_sram_diagnostic_length_and_uart_busy': 7,
                                      'wifi_rx_error_retry_length_and_no_wrap': 4,
                                      'wifi_hwnat_truncation': sum(result[1] for result in hwnat_results),
                                      'wifi_last_rate_and_init_truncation': sum(result[1] for result in fixed_results),
@@ -2319,7 +2546,7 @@ def main():
               'excluded': ['full boot', 'live hardware timing', 'dynamic callback registration',
                            'live RX scheduling, TDMA interrupt delivery and Wi-Fi forwarding',
                            'FE tunnel engine and slot 1 diagnostic selectors 1 and 2',
-                           'Wi-Fi/PPE handlers other than type 1 IDs 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 29, 30 and type 3 IDs 3, 4, 5']}
+                           'Wi-Fi/PPE handlers other than type 1 IDs 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 29, 30 and type 3 IDs 1, 2, 3, 4, 5, 9']}
     args.output.write_text(json.dumps(result, indent=2) + '\n')
     print(f'PASS: {sum(counts.values())} stock/rebuilt RV32 mailbox comparisons: {counts}')
     print(f"PASS: {sum(result['rebuild_only_cases'].values())} rebuilt RV32 guard and failure cases")
