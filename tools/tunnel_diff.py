@@ -1,6 +1,92 @@
 import struct
 
 
+def tunnel_segment_cases(pair, code, command):
+    stock, rebuilt = pair.make()
+    logs = ([], [])
+    capacity = [1]
+
+    def read(cpu, offset, size, index):
+        assert offset == 0x6c and size == 4
+        value = capacity[0] << 8
+        logs[index].append(('read', 0x1ec12000 + offset, size, value))
+        return value
+
+    def write(cpu, offset, size, value, index):
+        assert size == 4 and offset in range(0x1e0, 0x1fc, 4)
+        logs[index].append(('write', 0x1ec12000 + offset, size, value))
+
+    for index, trace in enumerate((stock, rebuilt)):
+        trace.cpu.mmio_map(0x1ec12000, 0x1000, read, index, write, index)
+    cases = 0
+    guards = 0
+    sources = ((0x20004000, 0, 0), (0x3e83eb20, 32, 80),
+               (0x3fffffff, 0xffff, 0xffff), (0x20004001, 0x1234, 0xabcd))
+    for available in (0, 1, 255):
+        capacity[0] = available
+        for packet, length, offset in sources:
+            for operation in range(8):
+                for first, last in ((0, 0), (1, 0), (0, 1), (1, 1), (0xffffffff, 0x80000000)):
+                    patch = (0xc0321234, 0xc036abcd, 0x13579bdf, 0x2468ace0)
+                    segment = struct.pack('<10I', packet, length, offset, operation, first, last, *patch)
+                    rebuilt.cpu.mem_write(command, segment)
+                    for log in logs:
+                        log.clear()
+                    assert stock.call(code + 0x5fc, 7, packet, length, offset, operation,
+                                      first, last, patch[0], stack_words=patch[1:]) == 0
+                    assert rebuilt.call(pair.symbols['npu_tunnel_submit_segment'], command) == (
+                        0 if available else 0xffffffff)
+                    assert logs[0] == logs[1]
+                    assert rebuilt.cpu.mem_read(command, len(segment)) == segment
+                    expected = [('read', 0x1ec1206c, 4, available << 8)]
+                    if available:
+                        information = operation << 24 | 7 | (bool(first) << 31) | (bool(last) << 30)
+                        expected += [('write', address, 4, value) for address, value in
+                                     ((0x1ec121e4, length << 16 | offset), (0x1ec121e8, information),
+                                      (0x1ec121ec, patch[0]), (0x1ec121f0, patch[1]),
+                                      (0x1ec121f4, patch[2]), (0x1ec121f8, patch[3]),
+                                      (0x1ec121e0, packet & 0x1fffffff))]
+                    assert logs[0] == expected
+                    cases += 1
+                    guards += not available
+    patch = (0xc0320a01, 0, 0, 0)
+    packet, length, offset, operation = 0x20007000, 96, 66, 0
+    segment = struct.pack('<10I', packet, length, offset, operation, 0, 1, *patch)
+    rebuilt.cpu.mem_write(command, segment)
+    successful_writes = None
+    for available in (1, 0, 1):
+        capacity[0] = available
+        for log in logs:
+            log.clear()
+        assert stock.call(code + 0x5fc, 7, packet, length, offset, operation,
+                          0, 1, patch[0], stack_words=patch[1:]) == 0
+        assert rebuilt.call(pair.symbols['npu_tunnel_submit_segment'], command) == (
+            0 if available else 0xffffffff)
+        assert logs[0] == logs[1]
+        assert rebuilt.cpu.mem_read(command, len(segment)) == segment
+        writes = [event for event in logs[1] if event[0] == 'write']
+        if available:
+            if successful_writes is None:
+                successful_writes = writes
+            else:
+                assert successful_writes == writes
+        else:
+            assert not writes
+            guards += 1
+        cases += 1
+    for packet, length, offset, operation in ((0, 1, 0, 0), (0x1fffffff, 0, 0, 0),
+                                             (0x40000000, 0, 0, 0), (0x20004000, 0x10000, 0, 0),
+                                             (0x20004000, 0, 0x10000, 0), (0x20004000, 0, 0, 8),
+                                             (0x20004000, 0, 0, 0xffffffff)):
+        rebuilt.cpu.mem_write(command, struct.pack('<10I', packet, length, offset, operation, 0, 0, 0, 0, 0, 0))
+        logs[1].clear()
+        assert rebuilt.call(pair.symbols['npu_tunnel_submit_segment'], command) == 0xffffffff
+        assert not logs[1]
+        guards += 1
+    assert rebuilt.call(pair.symbols['npu_tunnel_submit_segment'], 0) == 0xffffffff and not logs[1]
+    return cases, guards + 1
+
+
 def bridge_fixture(trace, writes):
     base = 0x1ec12000
     reads = []

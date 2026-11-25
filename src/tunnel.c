@@ -99,18 +99,36 @@ static uint16_t bridge_diagnostics(void)
     return 1u;
 }
 
-static int bridge_release(uint32_t length, uint32_t packet)
+static int bridge_submit(uint32_t packet, uint32_t header, uint32_t information,
+                         const uint32_t *patch)
 {
     if ((npu_mmio_read32(BRIDGE_RX_STATUS) & 0xff00u) == 0u)
         return -1;
-    npu_mmio_write32(BRIDGE_TX_COMMAND + 4u, length << 16u);
-    npu_mmio_write32(BRIDGE_TX_COMMAND + 8u, 0xc2000007u);
-    npu_mmio_write32(BRIDGE_TX_COMMAND + 12u, 0u);
-    npu_mmio_write32(BRIDGE_TX_COMMAND + 16u, 0u);
-    npu_mmio_write32(BRIDGE_TX_COMMAND + 20u, 0u);
-    npu_mmio_write32(BRIDGE_TX_COMMAND + 24u, 0u);
+    npu_mmio_write32(BRIDGE_TX_COMMAND + 4u, header);
+    npu_mmio_write32(BRIDGE_TX_COMMAND + 8u, information);
+    for (uint32_t index = 0u; index < 4u; ++index)
+        npu_mmio_write32(BRIDGE_TX_COMMAND + 12u + index * 4u, patch ? patch[index] : 0u);
     npu_mmio_write32(BRIDGE_TX_COMMAND, packet & 0x1fffffffu);
     return 0;
+}
+
+static int bridge_release(uint32_t length, uint32_t packet)
+{
+    return bridge_submit(packet, length << 16u, 0xc2000007u, 0);
+}
+
+int npu_tunnel_submit_segment(const struct npu_tunnel_segment *segment)
+{
+    if (!segment || segment->packet < PACKET_START || segment->packet >= PACKET_END ||
+        segment->length > 0xffffu || segment->offset > 0xffffu || segment->operation > 7u)
+        return -1;
+    uint32_t information = segment->operation << 24u | 7u;
+    if (segment->first != 0u)
+        information |= 0x80000000u;
+    if (segment->last != 0u)
+        information |= 0x40000000u;
+    return bridge_submit(segment->packet, segment->length << 16u | segment->offset,
+                         information, segment->patch);
 }
 
 static uint16_t release_reassembly(void)
