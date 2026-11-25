@@ -99,6 +99,34 @@ IFC56 候选 FIT 为 `b6558ebdbf690bc01efc096e57fee8c04d411d990e37a681fd1ca116a2
 
 引导文件 `etc/modules.d/21-ct-wed-prepare` 保持 `ct_wed_platform prepare=1 prepare_bm=1 inspect=1 start_trace=1 bm_debug=1`，随后加载 `ct_wed_guard_v2`。`bm_debug` 是权限 `0444` 的模块参数，随模块首次加载启用。此次准备和复核全部离线完成；板上启动、读取 `tx_snapshot` 和逐包序号采集留给独占板子的主线执行。产物目录的 `manifest.json` 保存各源文件、模块、内核、固件和 FIT 摘要，以及条目与配置复核结果。
 
+### UDP 准入修正及 71 字节重复交付
+
+前述 IFC56 实验的准入失败已定位到测试路径。Mac `en6 → 192.168.1.122` 为直连二层路径，`en0 → 192.168.1.120` 经 `192.168.1.1` 网关；两个方向共享 conntrack。默认 bridge `fw4/forward` 对 TCP/UDP 执行 `flow add @fb`，先持有该 UDP 流；重建 NPU 的 `wlan_short_guard_verified=false` 使桥准入返回 `-95`。原记录的两向源 MAC 为端点 MAC；硬件安装请求次数从 12 增至 76。成功 TCP 的两向源 MAC 则已由路由器重写。现有准入诊断中的 `family=4` 指 IP 地址族，桥路径由独立的 `flow_cls_offload.bridge` 决定。
+
+在 mailbox 修复版、IFC57 启动中，仅对全新 UDP tuple `55925 → 55924` 在专用 bridge flow-add 链头加入两条精确 `counter return`，其余流仍沿原规则运行。现有反向网关路径使 inet flowtable 接管该连接；两向进入 BND，输出源 MAC 均为路由器。实验后按 handle 删除两条规则，规则文本与实验前逐字一致。此实验保持 NPU 能力门控、IFC57、Mac 路由和默认上网 `en4`。
+
+按 Ethernet 长度 `1242,72,71,72,1242` 各发送 4000 包，接收 20000 个唯一序号，无丢失和重复。各阶段中间 2000 包窗口的 WDMA、BM 发放、无线 token 归还和 BM 归还四项分别均为 `2000,2000,0,2000,2000`。真实 TXP 长度分别为 1242 和 72，解析段均为 72。原始目录 `build/ack-length-lab/1795587181615677000/`，精确规则与恢复记录在 `build/private-ram-trials/ct-mailbox-order-16e806a/udp-inet-55924/`。
+
+随后从 RAM 启动单字节 IFC56 镜像，FIT SHA-256 `9c7f0de345024e2d2ebc91bfb360ce7290de3bebcf86b89d75a86c01736d8f45`，boot ID `77e5261a-29b1-4379-9505-c016a6ffeace`。Image 偏移 9540572 的规则上界从 57 改为 56，所有其它 Image 字节、1100 项 cpio、FDT 和 NPU 完全相同。正式 PonWrt 仍为 IFC57。使用同样的 tuple 隔离方法，端口改为 `55927 → 55926`，得到：
+
+| Ethernet 帧长 / 阶段 | 发出 | 收到次数 | 唯一序号 | 重复次数 | 窗口发放 / 归还 |
+|---|---:|---:|---:|---:|---:|
+| 1242 / 0 | 4000 | 4000 | 4000 | 0 | 2000 / 2000 |
+| 72 / 1 | 4000 | 4003 | 4000 | 3 | 2000 / 2000 |
+| 71 / 2 | 4000 | 15337 | 3992 | 11345 | 2000 / 31975 |
+| 72 / 3 | 4000 | 4000 | 3992 | 8 | 2000 / 2000 |
+| 1242 / 4 | 4000 | 4000 | 3981 | 19 | 2000 / 2000 |
+
+接收端逐包核对来源、en0 接口、TOS、阶段号、唯一序号和完整 payload。首批重复包含阶段 1 最后一个序号 7999，随后阶段 2 的序号 8000、8001、8002 等重复交付。两次中间快照的硬件发放增量为 2000，`wpdma_free_token_mib` 与 `txfree_to_bm_mib` 均增加 31975，约为发放的 15.99 倍。重新发送 72 字节后，计数比例恢复一比一，但连续中间描述符已重复使用 token 0，接收序号仍出现少量重复和缺失。此结果把短帧问题收窄到无线发送及 token 回收链；正式保护继续保留。
+
+原始目录 `build/ack-length-lab/1795587596981215000/` 保存完整阶段计数、序号集合及重复示例。该轮同步 SSH 快照会暂停发包，71 字节阶段最后两个描述符恰为软件发送缓冲。
+
+第二次独立启动同一 IFC56 FIT，boot ID `34ebec06-7ece-4496-8c15-27eaa4aabe90`，使用新 tuple `55931 → 55930`。每阶段在发包持续期间异步读取 32 次 TX snapshot；每次记录 boot ID 和 uptime。五阶段共 160 次读取完成。71 字节阶段再次出现 2000 次发放、31980 次归还；发送 4000 个唯一包，接收 15351 次，其中 11504 次重复。首个 live 快照中，两项中间描述符同时为 `buf0=0x82600000, ctrl=0x804c4047, buf1=0x82580000`，`SD_LEN0=76`、`SD_LEN1=71`；地址映射和 TXP 内的 token 均为 0，`nbuf=1`、真实 TXP 长 71，payload 的 tuple、阶段 2 与序号完全匹配。相邻两项读取到同一 payload；后续采样继续复用该 token。
+
+该轮原始记录在 `build/ack-length-lab/1795587973128018000/`。完整流量采集后已结束 IFC56 实验并恢复 IFC57。接下来的诊断目标是首次短帧到来时的 WA0 原始 TXFREE 条目和 BM 入池顺序，区分重复发送先发生还是重复归还先发生；同时保留真实 TXP 和唯一接收序号。已有 CT216 的 `SDL1_FIXED` 写回失败、CT219 的 GDM3 最小帧 72 仍重复，后续从实际完成消息入手。
+
+恢复镜像同时集成 NPU `5cb5ba7`，FIT 为 `e5e8c987d3d84bfd38bfaf79cd427f118a450aa4d896e8c169cf40fe519e5e06`，boot ID `f18a1d36-97c2-4fb3-b968-e7d04f25fe1a`。新 tuple `55933 → 55932` 再次完成五阶段各 4000 包：20000 个唯一序号完整交付，无重复。正常长度中间窗口发放/归还均为 2000/2000，受保护的 71 字节窗口均为 0。临时规则删除后与原链一致；记录在 `build/ack-length-lab/1795588222748325000/` 和 `build/private-ram-trials/ct-mailbox949-npu-5cb5ba7/udp-restored-55932/`。
+
 ## 原始记录
 
 工作区 `build/ack-reason-lab/trial-{0,1,2}` 保存了端点 JSON、接口增量、路由以及 `before/active-2/active-8/active-15/after` 快照。诊断 FIT SHA-256 为 `e99b07612f088f2b593cf6c89bb7c382f0ddb1419ab39e0f1e8b0535c84d4dca`，从 RAM 引导，NAND 禁用。启动工具的末尾符号检查退出后，又用串口取得的固定 SSH 公钥逐项复核板型、空 MTD、重建载荷加载信息、WED `state=3 irq_ready=1 error=0` 和诊断入口；三次测试期间均为同一 boot ID `2b6426cd-9ba7-4320-82c2-918d5acccc10`。此次仅提交诊断结果，未改量产固件。
