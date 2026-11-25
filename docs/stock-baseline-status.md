@@ -6,10 +6,12 @@
 
 - 8-hart M-mode 启动骨架、每核 16 KiB 实验栈、BSS 初始化、trap/PLIC 和 UART。hart0 初始化 10 ms 定时器，hart2 处理 timer IRQ，更新 BA 时钟。
 - Mailbox 参数与状态截断、中断确认、同步完成、异步回包和每核快照。NPU 通知复现信号量 30 的申请、读取、释放序列；通知状态先读一次，再最多重试 30 次。
+- hart0 槽 1 用专用 wrapper 映射真实 host DMA 到命令 alias；其它槽 callback 和登记缓冲保持 raw DMA。桥诊断使用 SoC console，内部 UART 除数和九次启动写序复现原厂。槽 1 命令 6 的 selector 1 执行原厂单次桥控制写。
 - 状态 bit 5 按 hart 和合法 host 槽登记缓冲区；可查询、覆盖、撤销，重置时清空。hart0 槽 1 已接入[七个隧道配置命令](tunnel-slot1.md)，包括共享 SRAM 表、VXLAN MTU 和 SRv6 头。
 - hart0 槽 0 的共享命令分派，按类型/ID 查表，并保留 16 位 handler 返回值。合法但未接入的 handler 返回 `1`，越界 ID 返回 `0`。`GET 1` 写回原厂固定值 `0xde/0xd05`，`SET 2` 明确接入原厂成功空操作。
 - 默认接入 type 1 的 `SET 0/1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/29/30`，覆盖 PCIe RX 环、驱动和 BA 配置、删站、packet-buffer 地址、force-to-CPU、PCIe 状态和端口、快速路径标志、NoBA、按 TID 分流策略和 Wi-Fi HWNAT 初始化。重建版校验报文长度和参数边界，按实际字段宽度读取。
 - 冷启动按原厂顺序初始化 SRAM、3000 项共享 RX 包池和 2000/5000 项 ID 表。`GET 3` 按 selector 复用或分配 32 字节对齐的计数区。`GET 5` 返回 WCID 计数区的 host 地址，与 RX 环初始化共用 ID 19（selector 1）或 20（其它 selector）的 1024 字节区；空间不足时地址为零。
+- `SET 19..28` 复现各自的原厂空或仅日志行为；`GET 0/6/7` 写零、`GET 8` 成功空应答。`GET 2` 返回真实普通 RX 的按类型、WCID 和汇总统计，`GET 9` 输出 SRAM 分配记录；布局、NoBA 和重试计数见 [GET 2 / GET 9](wifi-get2-get9.md)。
 - Connac2 `SET 1 → GET 4` 按共享包池顺序分配 buffer ID，写两环描述符和 PCIe 映射。重建版校验包池、端口和描述符数量，环完整后才返回基址；同尺寸重复初始化幂等，尺寸变更直接拒绝。
 - `SET 1` 按原厂顺序分配辅助 SRAM，初始化 12/16 字节工作队列、共享暂存、每环计数区及缓冲账本。共享区只在第一次成功设置 RX 环时清空，第二环启动时保留已有内容。
 - 两条 Connac2 环均支持单缓冲 RX 消费和补环，复现各自的 PCIe 索引回写节奏。缺 ID 时复用旧缓冲；正常收包把旧 ID 交给调用方，显式归还后才重新进入共享池。
@@ -20,6 +22,7 @@
 - 已实现原厂双 TDMA 提交环、完成 FIFO 与未命中回退：ID 在提交后由 TDMA 持有，完成时直接归还或移交 host 队列；锁忙时保留 FIFO 条目。引擎初始化及消费游标检查已接启动和 IRQ，hart3 轮询完成 FIFO；原厂指定板型回到 host 路径。
 - 已把单段 RXD 解析和 `0x5ae6` 策略接到普通 host、带策略标记的 host、TDMA 和直接归还路径。MPDU 与 A‑MSDU 支持 `SET 4` 开关、BA 重排、`SET 16` BAR 和超时释放。`SET 6` 排空目标 WCID 的八个 TID，再恢复默认 BA 状态；删后可重建。乱序 A‑MSDU 组内遇锁忙时保留剩余子帧续排。单段补环缺 ID 时清理当前频段的活动 BA，再复用原描述符。
 - 双频 RX 服务入口在读描述符前巡检 BA，之后选择单段分类或分片处理；分类锁忙后重试同一缓冲，不重复推进 RX 环。Connac2 模式由 hart1 轮询，每轮按 `1,0` 分别服务所有已就绪的环。
+- 桥通道 7 的真实 FIFO 首片生产者、双协议 pending 和 selector 2 释放已通过原厂执行链对照；通用分段编码保留七字提交顺序并报告容量不足。接入 hart7 前仍需后续片拼接、部分提交所有权、一般隧道转发和 FE 初始化。
 
 ## 离线回归
 
@@ -133,8 +136,18 @@ Mac `en0` 接 5 GHz Wi-Fi，`en6` 接 HG5585F 的 2.5G LAN1，`en4` 保持默认
 
 原始记录分别位于工作区 `build/npu-ctrl-NHmpX6Rk/image/`、`build/npu-0290dd5-fJ45Mo/image/ctrl8a-*` 及 Mac 双接口目录 `20261125-124353-432175`、`20261125-124423-107294`。
 
+### 真实 DMA 桥诊断与 host 发布顺序
+
+`a0ffbae` 固定快照通过 4477 组原厂对照、336 组保护、三个八核冷启动以及 `check ram-payload`；ELF 为 `1156ddb2ed831572305252159fe63e30ffcf073017f7bf2f3132d8db4f864da9`。RAM FIT `4fc0b669342320374e92d23944331f78b6154d219bb9e9690325eae529dd992a` 保留 IFC57、只读 TX snapshot、LAN4 和禁用 NAND。2026-11-25 串口启动后 boot ID 为 `32a78908-2d02-4d21-8f2b-5a53fa3082e0`，Mac 已授权、160 MHz、双向 2401.9 Mbps。板上 NPU 是此快照；后续 GET 2 / GET 9 和桥分片实现仍在下一次集成回归中。
+
+临时模块复用驱动 coherent DMA 和 hart0 锁，以 `0x85e58000`、16 字节请求发送桥诊断。沿当前驱动的 `parameter → length → sequence → status` 顺序，返回 `0x7`，无诊断文本。紧接着只读 NPU 快照为 `source=8,hart=0,parameter=0x85e58000,length=16,status=0x7`，槽 1 handler 地址正确为 `0x84000b00`。sequence 写已触发中断，但固件读取到旧状态，选中槽 0。
+
+同一启动只调整临时模块的发布顺序为 `parameter → length → status → sequence`：NPU 快照变为请求 `0x801`，host 收到 `0x807`、返回码 1、16 字节请求逐字不变。串口完整收到按地址排列的 56 行桥寄存器诊断；各值为零，当前 FE 桥尚未初始化。输出结束后 Linux 和 WED 保持运行。原厂 ARM `Image` 的顺序也为先 status、后 sequence 触发，详见 [host 契约](firmware-contract.md#原厂-host-mailbox)。正式修复应在 PonWrt host 提交处恢复原厂发布顺序，保留锁、coherent 缓冲及超时。
+
+原始记录位于工作区 `build/npu-dma-a0ffbae-ZUIZWM/image/bridge0-dma-acceptance/`、`bridge-state-read.txt` 和 `bridge-state-status-before-seq/`。本地模块、串口脚本和构建产物不进入提交。
+
 ## 下一批验收
 
 1. 继续收窄 [短包 CPU 旁路](ack-ppe-reason.md) 的根因。57/58 字节入口分流已有可逆对照；下一步关联同一硬件帧的中间描述符、BM/token、真实 TXP 长度、72 字节解析窗口和归还次数，再以完整交付、重传、稳定期 ACK 入 Linux 数及相对空闲 CPU 验收。
-2. 对齐其余 RRO、PPE/Wi-Fi 控制及中断路径。SET 15 的真实多分片重试和 GET 1、SET 2 已有独立离线回归，下一版集成后实测。长分片资源不足后的恢复和重建固件的两台 Wi-Fi 设备间转发仍需实机验收。
-3. 槽 1 命令 6 子命令 0 已实现只读桥诊断，后续验收 UART 实际输出；子命令 1/2、FE 引擎初始化、隧道实包收发和其它 hart 的隧道路径继续重建。Wi-Fi SET 30 的早期启动隔离条件见 [专门记录](wifi-set30-validation.md)。原厂基线实机验收后再测试自定义指令。
+2. 修复 PonWrt host 的 mailbox 发布顺序，验证新请求快照及正式 Wi-Fi/PPE 命令；按流采集准入返回值，定位已学 UNB 却未绑定的路径。SET 15、GET 1/2/9、SET 2 和空控制项继续做最终集成及实机验收。长分片资源恢复和两台 Wi-Fi 设备间转发仍待实机验收。
+3. 桥诊断 selector 0 已在真实 DMA 请求中得到完整串口输出；selector 1 保持离线验证，selector 2 真实生产与释放链已实现但未接 hart7。下一项为后续分片拼接、一般隧道转发、FE 初始化及资源所有权验证。Wi-Fi SET 30 的早期启动隔离条件见 [专门记录](wifi-set30-validation.md)。原厂基线实机验收后再测试自定义指令。

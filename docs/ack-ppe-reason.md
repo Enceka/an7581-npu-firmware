@@ -84,6 +84,16 @@ PonWrt 新增只读 sysfs 属性 `/sys/bus/platform/devices/1fa03000.wireless-of
 | RAM FIT | `5bcc0ffc4b4d808f7c7bace51aee43a46f39e4a665b671b8a3eec92f6204fbaa` |
 | 含 initramfs 的原始 ARM64 Image | `52a8710e936e55d1ff589d1fa1352335a74a4aa98318f33c8f5d574cafb04ce8` |
 | FIT 的压缩 kernel 数据 | `e94fb56f6b5ac5d4031a71de3511475d07012a73a0c0cdd003d78c0177868daa` |
+
+### 均匀发包基线与 IFC56 准入观察
+
+2026-11-25 在上述 TX snapshot RAM 启动中，使用同一个 UDP tuple `192.168.1.120:55903 → 192.168.1.122:55902`，按 Ethernet 长度 `1242,72,71,72,1242` 各发 4000 个带唯一序号的包，速率 500 pps。同步采样所用时间从发包时钟中扣除，避免采样结束后补发形成突发。Mac 接收接口核验为 `en0`，默认上网仍为 `en4`。两向 PPE 为 BND，总 20000 个包全部收到，无重复，TOS 全为零。
+
+各阶段中间 2000 包窗口的 `wdma_processed_mib1 / txbm_to_wdma_mib / wpdma_free_token_mib / txfree_to_bm_mib` 四项增量分别均为 `2000,2000,0,2000,2000`。71 字节阶段软件连接跟踪增加 2000 包、114000 字节；72 字节阶段软件计数不增。真实 token 1092 的 TXP token 相同，TXP 长 72、`SD_LEN1=72`，payload 内的阶段与序号匹配。切回 72 字节后 token 1368 同样匹配。原始记录：工作区 `build/ack-length-lab/1795584072641209000/`。
+
+IFC56 候选 FIT 为 `b6558ebdbf690bc01efc096e57fee8c04d411d990e37a681fd1ca116a2537f6e`：对基线解压 Image 仅偏移 `9540572` 的一个字节从 57 改为 56，来源是重新编译后 `ct_ifc_guard+4` 的规则上界。其它 Image 字节、所有 initramfs 条目、FDT、NPU `8a4da12` 和 TX snapshot 模块完全相同；正式 PonWrt 阈值保持 57。
+
+串口 RAM 启动此候选后，两条独立测试流 `55905 → 55904` 和 `55907 → 55906` 均完整交付 20000 包、无重复，但硬件计数始终为零、连接跟踪只见软件 `[OFFLOAD]`。第二条流在硬件表中已学到两向 UNB，未变成 BND；ARP 完整、Mac 已授权、绑定速率为 30。此次长度实验停在准入阶段，后续先读取 host offload callback 的原始 errno 和软件表项，再继续硬件 71 字节验收。源码已有按时间刷新触发的硬件 add 重试，修复应针对失败入口。原始记录：工作区 `build/ack-length-lab/1795584650076607000/` 和 `1795584806993482000/`。
 | `ct_wed_platform.ko`，58624 字节 | `ed817fe44c662040d6b4493a0493af50459423558b21bee22b8522b2d6ff6449` |
 | 未改动的 DTB | `86ea82d97327dd83e7343ce510dd3f641294cd38b159303384e68d9d1136aab7` |
 
