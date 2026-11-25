@@ -361,6 +361,49 @@ class FirmwarePair:
         assert logs[1] == [(TIMER + 0x104, 4, 250000), (TIMER + 0x100, 4, 0xa5a5a5a5)]
         return 1
 
+    def console_transmit(self):
+        stock, rebuilt = self.make()
+        base = 0x1fbf0000
+        logs = ([], [])
+        busy = [0, 0]
+
+        def read(cpu, offset, size, index):
+            assert offset == 0x14 and size == 4
+            value = 0xffffffdf if busy[index] else 0xffffffff
+            busy[index] = max(0, busy[index] - 1)
+            logs[index].append(('read', base + offset, size, value))
+            return value
+
+        def write(cpu, offset, size, value, index):
+            assert offset == 0 and size == 4 and 0 <= value <= 255
+            logs[index].append(('write', base + offset, size, value))
+
+        def wrong_read(cpu, offset, size, _):
+            raise AssertionError(('internal UART console read', offset, size))
+
+        def wrong_write(cpu, offset, size, value, _):
+            raise AssertionError(('internal UART console write', offset, size, value))
+
+        for index, trace in enumerate((stock, rebuilt)):
+            trace.cpu.mmio_map(base, 0x1000, read, index, write, index)
+            trace.cpu.mmio_map(TIMER, 0x1000, wrong_read, None, wrong_write, None)
+        for value in range(256):
+            for log in logs:
+                log.clear()
+            stock.call(CODE + 0x360c, value)
+            assert rebuilt.call(self.symbols['npu_console_try_putc'], value) == 1
+            assert logs[0] == logs[1] == [('read', base + 0x14, 4, 0xffffffff),
+                                         ('write', base, 4, value)]
+        for log in logs:
+            log.clear()
+        busy[:] = [3, 3]
+        stock.call(CODE + 0x360c, 0x5a)
+        for _ in range(3):
+            assert rebuilt.call(self.symbols['npu_console_try_putc'], 0x5a) == 0
+        assert rebuilt.call(self.symbols['npu_console_try_putc'], 0x5a) == 1
+        assert logs[0] == logs[1]
+        return 257
+
     def boot_smoke(self, revision, strap, configuration, tdma):
         _, trace = self.make()
         trace.registers[0x194] = configuration
@@ -2021,6 +2064,7 @@ def main():
     pair.last_hart_mailbox()
     counts['hart7_mailbox_irq'] = 1
     counts['uart_boot_sequence'] = pair.uart_boot_sequence()
+    counts['console_transmit'] = pair.console_transmit()
     for hart, command, synchronous in itertools.product(range(8), range(8), (0, 1)):
         pair.registered_buffer(hart, command, synchronous)
     counts['registered_buffer'] = 8 * 8 * 2

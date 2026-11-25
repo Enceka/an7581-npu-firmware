@@ -7,6 +7,7 @@
 #define NPU_UART_FIFO (NPU_UART_BASE + 0x10u)
 #define NPU_UART_STATUS (NPU_UART_BASE + 0x14u)
 #define NPU_UART_DIVISOR (NPU_UART_BASE + 0x2cu)
+#define NPU_CONSOLE_BASE 0x1fbf0000u
 
 void npu_uart_init(void)
 {
@@ -26,6 +27,14 @@ int npu_uart_try_putc(char value)
     if ((npu_mmio_read32(NPU_UART_STATUS) & (1u << 5)) == 0u)
         return 0;
     npu_mmio_write32(NPU_UART_DATA, (uint32_t)(uint8_t)value);
+    return 1;
+}
+
+int npu_console_try_putc(char value)
+{
+    if ((npu_mmio_read32(NPU_CONSOLE_BASE + 0x14u) & (1u << 5)) == 0u)
+        return 0;
+    npu_mmio_write32(NPU_CONSOLE_BASE, (uint32_t)(uint8_t)value);
     return 1;
 }
 

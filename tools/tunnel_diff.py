@@ -81,7 +81,14 @@ def tunnel_cases(pair, code, globals_base, command, sram):
         assert offset == 0 and size == 4
         output.append(value)
 
-    rebuilt.cpu.mmio_map(0x1ec10000, 0x1000, uart_status, None, uart_write, None)
+    def wrong_uart_read(cpu, offset, size, _):
+        raise AssertionError(('internal UART diagnostic read', offset, size))
+
+    def wrong_uart_write(cpu, offset, size, value, _):
+        raise AssertionError(('internal UART diagnostic write', offset, size, value))
+
+    rebuilt.cpu.mmio_map(0x1fbf0000, 0x1000, uart_status, None, uart_write, None)
+    rebuilt.cpu.mmio_map(0x1ec10000, 0x1000, wrong_uart_read, None, wrong_uart_write, None)
     names = ('FSM_ST', 'PKTBUF_FREE_SIZE', 'TXMBI_INCNT', 'TXCMD_INCNT', 'TXCMD_OUTCNT',
              'RXCMD_INCNT', 'RXCMD_OUTCNT', 'RXMBI_OUTCNT')
     diagnostic = list(zip(names, range(0x290, 0x2b0, 4)))
@@ -122,6 +129,12 @@ def tunnel_cases(pair, code, globals_base, command, sram):
         compare()
     assert not rebuilt_reads and not output and not polls
     assert not stock_writes and not rebuilt_writes
+    stop_after = 0
+    rebuilt.cpu.mem_write(command, struct.pack('<4I', 6, 0, 0, 0xffffffff))
+    assert rebuilt.call(symbols['npu_tunnel_dispatch'], command, 16, step_limit=150000) == 0
+    assert rebuilt_reads == [0x290] and not output and len(polls) == 4096
+    for log in (rebuilt_reads, output, polls):
+        log.clear()
     stop_after = expected.index(b'\n') + 1
     rebuilt.cpu.mem_write(command, struct.pack('<4I', 6, 0, 0, 0xffffffff))
     assert rebuilt.call(symbols['npu_tunnel_dispatch'], command, 16, step_limit=150000) == 0
@@ -146,4 +159,4 @@ def tunnel_cases(pair, code, globals_base, command, sram):
         empty.cpu.mem_write(command, struct.pack('<II2B', 3, 0, 2, 0))
         assert empty.call(symbols['npu_tunnel_dispatch'], command, 10) == 0
         assert bytes(empty.cpu.mem_read(symbols['srv6_lengths'], 8)) == bytes(8)
-    return 2 * (len(cases) + 4) + 1, len(invalid) + len(invalid_windows) + len(allocation_failures) + 1
+    return 2 * (len(cases) + 4) + 1, len(invalid) + len(invalid_windows) + len(allocation_failures) + 2

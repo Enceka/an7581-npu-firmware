@@ -41,7 +41,7 @@ static uint16_t write_header(uint32_t row, uintptr_t src, uint32_t bytes)
 static int diagnostic_char(char value)
 {
     for (unsigned int attempt = 0; attempt < UART_POLL_LIMIT; ++attempt)
-        if (npu_uart_try_putc(value))
+        if (npu_console_try_putc(value))
             return 1;
     return 0;
 }

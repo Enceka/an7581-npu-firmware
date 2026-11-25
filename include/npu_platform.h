@@ -110,6 +110,7 @@ void npu_plic_enable_source(uint32_t source);
 void npu_plic_hart_init(uint32_t hart_id);
 void npu_uart_init(void);
 int npu_uart_try_putc(char value);
+int npu_console_try_putc(char value);
 void npu_uart_putc(char value);
 void npu_uart_puts(const char *value);
 int npu_uart_getc(void);
