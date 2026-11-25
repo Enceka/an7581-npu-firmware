@@ -1,5 +1,6 @@
 #include "npu_mailbox.h"
 #include "npu_platform.h"
+#include "npu_tunnel.h"
 #include "npu_wifi_host_rx.h"
 #include "npu_wifi_rx.h"
 #include <stdbool.h>
@@ -321,6 +322,11 @@ static uint32_t npu_sram_alloc(uint16_t id, uint32_t size)
 release:
     npu_semaphore_release(lock, hart);
     return address;
+}
+
+uint32_t npu_tunnel_table_alloc(void)
+{
+    return wifi_pool_base != 0u ? npu_sram_alloc(0x81u, NPU_TUNNEL_REGION_BYTES) : 0u;
 }
 
 static void npu_sram_fill_ids(uint32_t address, uint32_t count)
@@ -2136,6 +2142,8 @@ void npu_mailbox_init(void)
     }
     npu_mmio_write32(NPU_MAILBOX_BASE + 4u, 0x100u);
     npu_mbox_register_slot(0u, 0u, dispatch_shared_slot);
+    npu_tunnel_init();
+    npu_mbox_register_slot(0u, 1u, npu_tunnel_dispatch);
     npu_mbox_register(1u, NPU_WIFI_PCIE_ADDRESS_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_DESC_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_TRAN_TO_CPU_ID, wifi_config_handler);

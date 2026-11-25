@@ -15,6 +15,7 @@ from unicorn.riscv_const import (
 )
 
 from evidence import STOCK_DIGESTS
+from tunnel_diff import tunnel_cases
 
 CODE = 0x84000000
 GLOBAL = 0x3E900000
@@ -1634,6 +1635,7 @@ def main():
         print(f'PASS: {len(profiles)} RV32 cold-boot profiles')
         return
     counts = {'slot': 0, 'shared': 0, 'notify': 0, 'wifi_setter': 0, 'wifi_counter': 0, 'wifi_rx_rings': 0}
+    counts['tunnel_slot'] = tunnel_cases(pair, CODE, GLOBAL, COMMAND, SRAM)
     timer_cases = tuple(itertools.product((0, 7, 0x100, 0x107, 0x203, 0x307),
                                           (0, 0x20, 0x2000000, 0xFFEFFFFF)))
     for case in timer_cases:

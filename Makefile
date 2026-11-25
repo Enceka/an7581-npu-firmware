@@ -11,7 +11,7 @@ FLAGS := -march=$(ARCH) -mabi=ilp32 -mcmodel=medany -mno-relax -msmall-data-limi
 FLAGS += -B$(TOOLCHAIN)/bin/
 FW ?= npu_rv32.bin
 DATA ?= npu_data.bin
-OBJECTS := build/payload.o build/instructions.o build/platform.o build/uart.o build/mailbox.o build/wifi_host_rx.o
+OBJECTS := build/payload.o build/instructions.o build/platform.o build/uart.o build/mailbox.o build/wifi_host_rx.o build/tunnel.o
 
 .PHONY: all bootstrap inspect check evidence encoding-experiment host-test stock-diff boot-smoke ram-payload clean
 all: build/libnpu-payload.a build/lab.elf build/lab.dis build/lab.attributes
@@ -41,6 +41,9 @@ build/mailbox.o: src/mailbox.c include/npu_mailbox.h include/npu_platform.h | bu
 	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
 
 build/wifi_host_rx.o: src/wifi_host_rx.c | build
+	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
+
+build/tunnel.o: src/tunnel.c | build
 	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
 
 build/libnpu-payload.a: $(OBJECTS)
@@ -81,10 +84,10 @@ ram-payload: build/ram-npu_rv32.bin
 	python3 tools/ram_payload.py --build build
 
 host-test: | build
-	$(HOST_CC) -DNPU_HOST_TEST -Iinclude -std=c11 -O2 -Wall -Wextra -Werror tests/stock_protocol_test.c src/mailbox.c src/wifi_host_rx.c -o build/stock_protocol_test
+	$(HOST_CC) -DNPU_HOST_TEST -Iinclude -std=c11 -O2 -Wall -Wextra -Werror tests/stock_protocol_test.c src/mailbox.c src/wifi_host_rx.c src/tunnel.c -o build/stock_protocol_test
 	build/stock_protocol_test
 
 clean:
 	rm -rf build
 
--include build/payload.d build/platform.d build/uart.d build/mailbox.d build/wifi_host_rx.d
+-include build/payload.d build/platform.d build/uart.d build/mailbox.d build/wifi_host_rx.d build/tunnel.d
