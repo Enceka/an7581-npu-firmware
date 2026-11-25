@@ -277,6 +277,19 @@ IFC57启动 `6464f2af-de37-48a9-ab7a-8395b39ec1de`、端口55986，3001个序号
 
 原始目录 `build/wa0-query-capture/board-ifc57-query72/`、`board-ifc56-query71/` 含完整WA日志、冻结WA0二进制、48条TX快照、交付序号与证据SHA清单；配对摘要为 `build/wa0-query-capture/board-comparison.json`。两轮均 `log_state=0 query_sent=8 last_error=0` 完成清理。查询版实验后恢复完整统计的IFC57正式RAM镜像。
 
+
+### WA 原生计数口径与 v0 打包点
+
+对同一 WA 固件按 mt76 的三个下载区段解析，并用 NDS32 binutils 2.42 反汇编。复核原始指令后，入口直方图的覆盖范围已明确：`0x10206f68` 的处理函数在 `0x10206f78` 提取包头高5位，仅 type6 在 `0x10206f84..0x10206fa8` 更新 `from_lmac`。其它类型直接转至 `0x102071fc`，将原对象交给发送函数 `0x10208b5c`。`to_host` 则在聚合 flush 路径更新。查询函数逐项读取实时计数并调用打印函数，输入和输出计数覆盖的消息类型、队列边界与时点不同；24/25 差值需要带上逐事件类型和队列状态继续追踪。
+
+复位代码 `0xe0000290` 设置 `gp=0x1031ec18`。输入直方图地址 `0x103085b4`、13项；输出 `0x103085e8`、19项；出队 `0x10308634`、10项。格式字符串、地址映射、入口类型分支及调用目标已对原始字节核验，报告为工作区 `build/wa-producer-analysis/counter-map.json`，复核脚本为 `verify_map.py`。
+
+v0 消息头构造函数位于 `0x10208f8c`，写入 type24、数量左移16位以及值为零的第二个word。随后 token 序列化从 `0x10208fa0` 开始，读取 `0x10333c88` 起始、每条10字节的待发送记录；token 由记录byte0和byte1低7位组成。下一组抓点应同时保存待发送数量、这12条记录及最终32字节消息。
+
+本轮尝试在入口类型分支前加入只匹配“32字节、12个零token”的日志钩子。有限NDS32二进制模型的600组随机检查通过，验证寄存器恢复、原始包字节和32字节栈写入范围。将钩子分别放入原零填充区 `0x10218000` 和 `0x10217c00` 的两份IFC57 RAM镜像，均在WA初始化阶段超时，无线驱动自动停靠；尚未进入流量测试，IFC56镜像未启动。失败记录保存在 `build/wa-entry-probe/board-result.json`，后续先确立WA下载区段完整性和可执行地址约束，再上板入口钩子。
+
+实验后恢复原始WA固件（SHA-256 `abeeb316…`）、正式NPU `bb7f170` 与 IFC57，最新启动 `044360fc-e2c2-4017-824b-e135023623a7`。Mac重新授权；WED为 `state=3 irq_ready=1 error=0`；16次GET1、2次GET2全通过，回复长度4680。临时模块卸载，bridge只保留原flow-add规则，MTD为空、默认网络en4，本轮未写NAND。
+
 ## 原始记录
 
 工作区 `build/ack-reason-lab/trial-{0,1,2}` 保存了端点 JSON、接口增量、路由以及 `before/active-2/active-8/active-15/after` 快照。诊断 FIT SHA-256 为 `e99b07612f088f2b593cf6c89bb7c382f0ddb1419ab39e0f1e8b0535c84d4dca`，从 RAM 引导，NAND 禁用。启动工具的末尾符号检查退出后，又用串口取得的固定 SSH 公钥逐项复核板型、空 MTD、重建载荷加载信息、WED `state=3 irq_ready=1 error=0` 和诊断入口；三次测试期间均为同一 boot ID `2b6426cd-9ba7-4320-82c2-918d5acccc10`。此次仅提交诊断结果，未改量产固件。
