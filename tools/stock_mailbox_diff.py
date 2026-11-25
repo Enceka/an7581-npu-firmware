@@ -459,7 +459,7 @@ class FirmwarePair:
             stock.call(CODE + address, step_limit=1000000)
         rebuilt.call(self.symbols['npu_wifi_memory_init'], step_limit=1000000)
 
-    def wifi_rx_rings(self, port, order, counts, synchronous, revision=0x10, strap=0):
+    def wifi_rx_rings(self, port, order, counts, synchronous, revision=0x10, strap=0, watch_wcid_init=False):
         stock, rebuilt = self.make(status=int(synchronous))
         stock.cpu.mem_write(GLOBAL, self.stock_data)
         stock.word(GLOBAL + 0x37AC, 30)
@@ -501,7 +501,22 @@ class FirmwarePair:
             request(0x30 | selector, 3)
         next_id = 0
         for selector, count in zip(order, counts):
+            if watch_wcid_init:
+                wcid_address = request(0x30 | selector, 5) | 0x20000000
+                assert SRAM <= wcid_address <= SRAM + SRAM_SIZE - 1024
+                writes = ([], [])
+
+                def record(cpu, access, address, size, value, log):
+                    log.append((address, size, value))
+
+                for trace, log in zip((stock, rebuilt), writes):
+                    trace.cpu.mem_write(wcid_address, b'\xa5' * 1024)
+                    trace.cpu.hook_add(UC_HOOK_MEM_WRITE, record, log, begin=wcid_address, end=wcid_address + 1023)
+                assert request(0x30 | selector, 5) == (wcid_address & 0x1FFFFFFF)
+                assert writes == ([], [])
             request(0x10 | selector, 1, count)
+            if watch_wcid_init:
+                assert writes[0] == writes[1] == [(wcid_address + offset, 4, 0) for offset in range(0, 1024, 4)]
             assert request(0x30 | selector, 4) == addresses[selector] & 0x1FFFFFFF
             actual = [trace.cpu.mem_read(addresses[selector], len(descriptor) * 768)
                       for trace in (stock, rebuilt)]
@@ -929,10 +944,26 @@ class FirmwarePair:
         traces = (stock, rebuilt)
         bases = tuple(struct.unpack('<I', trace.cpu.mem_read(address, 4))[0] for trace, address in zip(traces, slot))
         assert bases[0] == bases[1] != 0
+        wcid_writes = []
+
+        def record_wcid(cpu, access, address, size, value, context):
+            wcid_writes.append((context, cpu.reg_read(UC_RISCV_REG_PC), address, size, value))
+
+        count = struct.unpack('<I', rebuilt.cpu.mem_read(self.symbols['sram_record_count'], 4))[0]
+        records = dict(struct.iter_unpack('<H2xI', rebuilt.cpu.mem_read(self.symbols['sram_records'], count * 8)))
+        for band, offset in enumerate((0x2A9C, 0x2A94)):
+            address = struct.unpack('<I', stock.cpu.mem_read(GLOBAL + offset, 4))[0]
+            assert address == records[20 - band]
+            assert SRAM <= address <= SRAM + SRAM_SIZE - 1024
+            for trace in traces:
+                assert trace.cpu.mem_read(address, 1024) == bytes(1024)
+                trace.cpu.hook_add(UC_HOOK_MEM_WRITE, record_wcid, (trace.stock, band),
+                                   begin=address, end=address + 1023)
         for trace in traces:
             trace.cpu.mem_write(GLOBAL + 0x37C9, b'\x04')
 
         def compare(expected):
+            assert not wcid_writes, wcid_writes
             for trace, base in zip(traces, bases):
                 counters = tuple(struct.unpack('<I', trace.cpu.mem_read(base + offset, 4))[0]
                                  for offset in (52, 76, 84))
@@ -1692,7 +1723,7 @@ def main():
                 pair.wifi_counters(selectors, synchronous, used=used, function_id=5)
                 counts['wifi_counter'] += len(selectors)
         for port, order, ring_counts in itertools.product(range(4), ((1, 0), (0, 1)), ((768, 768), (1, 19))):
-            pair.wifi_rx_rings(port, order, ring_counts, synchronous)
+            pair.wifi_rx_rings(port, order, ring_counts, synchronous, watch_wcid_init=ring_counts == (1, 19))
             counts['wifi_rx_rings'] += 1
     ring_safety_cases = tuple(itertools.product(range(2), (0, 3)))
     for selector, available in ring_safety_cases:
