@@ -9,6 +9,15 @@ HOST_CC ?= cc
 CT_BRIDGE_GUARD ?= 0
 CT_SHORT_PAD ?= 0
 CT_TDMA_BANK ?= 0
+CT_NATIVE_PAIRS ?= 0
+ifneq ($(filter $(CT_NATIVE_PAIRS),0 1),$(CT_NATIVE_PAIRS))
+$(error CT_NATIVE_PAIRS must be 0 or 1)
+endif
+ifeq ($(CT_NATIVE_PAIRS),1)
+ifneq ($(CT_BRIDGE_GUARD):$(CT_SHORT_PAD):$(CT_TDMA_BANK),2:1:2)
+$(error CT_NATIVE_PAIRS=1 requires CT_BRIDGE_GUARD=2 CT_SHORT_PAD=1 CT_TDMA_BANK=2)
+endif
+endif
 ifneq ($(filter $(CT_TDMA_BANK),0 1 2),$(CT_TDMA_BANK))
 $(error CT_TDMA_BANK must be 0, 1 or 2)
 endif
@@ -32,6 +41,7 @@ ARCH := rv32imc_zicsr_zifencei
 FLAGS := -march=$(ARCH) -mabi=ilp32 -mcmodel=medany -mno-relax -msmall-data-limit=0 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -Os -g -Wall -Wextra -Werror -Iinclude
 FLAGS += -B$(TOOLCHAIN)/bin/
 FLAGS += -DNPU_CT_BRIDGE_GUARD=$(CT_BRIDGE_GUARD) -DNPU_CT_SHORT_PAD=$(CT_SHORT_PAD) -DNPU_CT_TDMA_BANK=$(CT_TDMA_BANK)
+FLAGS += -DNPU_CT_NATIVE_PAIRS=$(CT_NATIVE_PAIRS)
 FW ?= npu_rv32.bin
 DATA ?= npu_data.bin
 OBJECTS := build/payload.o build/instructions.o build/platform.o build/uart.o build/mailbox.o build/wifi_host_rx.o build/tunnel.o
@@ -72,7 +82,11 @@ build/.ct-tdma-bank-$(CT_TDMA_BANK): | build
 	rm -f build/.ct-tdma-bank-0 build/.ct-tdma-bank-1 build/.ct-tdma-bank-2
 	touch $@
 
-build/mailbox.o: src/mailbox.c include/npu_mailbox.h include/npu_platform.h include/npu_ct_guard.h build/.ct-bridge-guard-$(CT_BRIDGE_GUARD) build/.ct-short-pad-$(CT_SHORT_PAD) build/.ct-tdma-bank-$(CT_TDMA_BANK) | build
+build/.ct-native-pairs-$(CT_NATIVE_PAIRS): | build
+	rm -f build/.ct-native-pairs-0 build/.ct-native-pairs-1
+	touch $@
+
+build/mailbox.o: src/mailbox.c include/npu_mailbox.h include/npu_platform.h include/npu_ct_guard.h include/npu_native_pairs.h build/.ct-bridge-guard-$(CT_BRIDGE_GUARD) build/.ct-short-pad-$(CT_SHORT_PAD) build/.ct-tdma-bank-$(CT_TDMA_BANK) build/.ct-native-pairs-$(CT_NATIVE_PAIRS) | build
 	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
 
 build/wifi_host_rx.o: src/wifi_host_rx.c | build

@@ -366,6 +366,8 @@ uint32_t npu_tunnel_table_alloc(void)
     return wifi_pool_base != 0u ? npu_sram_alloc(0x81u, NPU_TUNNEL_REGION_BYTES) : 0u;
 }
 
+#include "npu_native_pairs.h"
+
 static void npu_sram_fill_ids(uint32_t address, uint32_t count)
 {
     for (uint32_t index = 0u; index < count; index += 2u)
@@ -517,6 +519,13 @@ enum npu_wifi_rx_result npu_wifi_rx_take_single(uint32_t selector,
     uintptr_t lock = npu_semaphore_acquire(NPU_WIFI_POOL_LOCK, hart, &granted);
     if (!granted)
         return NPU_WIFI_RX_RETRY;
+#if NPU_CT_NATIVE_PAIRS
+    uintptr_t pair_lock = native_lock(&granted);
+    if (!granted) {
+        npu_semaphore_release(lock, hart);
+        return NPU_WIFI_RX_RETRY;
+    }
+#endif
     uint32_t read = wifi_pool_read;
     uint32_t next_read = wifi_pool_next(read);
     enum npu_wifi_rx_result result = NPU_WIFI_RX_REUSED;
@@ -524,6 +533,9 @@ enum npu_wifi_rx_result npu_wifi_rx_take_single(uint32_t selector,
         uint32_t new_id = npu_mmio_read16(wifi_pool_base + read * 2u);
         if (new_id >= NPU_WIFI_POOL_COUNT || new_id == old_id ||
             (wifi_rx_in_flight[new_id / 32u] & (1u << (new_id % 32u))) != 0u) {
+#if NPU_CT_NATIVE_PAIRS
+            native_unlock(pair_lock);
+#endif
             npu_semaphore_release(lock, hart);
             return NPU_WIFI_RX_INVALID;
         }
@@ -538,14 +550,28 @@ enum npu_wifi_rx_result npu_wifi_rx_take_single(uint32_t selector,
             NPU_COMMAND_WINDOW | (cursor->packet_base + (old_id << NPU_WIFI_PACKET_SHIFT)),
             old_id, length,
         };
+#if NPU_CT_NATIVE_PAIRS
+        native_take(selector, old_id, packet->address, length >= 8u);
+        native_unlock(pair_lock);
+#endif
         result = NPU_WIFI_RX_PACKET;
     } else {
+#if NPU_CT_NATIVE_PAIRS
+        native_unlock(pair_lock);
+#endif
         npu_semaphore_release(lock, hart);
         enum npu_wifi_rx_work_result flush = wifi_rx_ba_flush_band(selector);
         if (flush == NPU_WIFI_RX_WORK_RETRY)
             return NPU_WIFI_RX_RETRY;
         if (flush == NPU_WIFI_RX_WORK_INVALID)
             return NPU_WIFI_RX_INVALID;
+#if NPU_CT_NATIVE_PAIRS
+        pair_lock = native_lock(&granted);
+        if (!granted)
+            return NPU_WIFI_RX_RETRY;
+        native_take(selector, old_id, 0u, false);
+        native_unlock(pair_lock);
+#endif
         wifi_stats_count(selector, NPU_WIFI_STATS_NO_BUFFER);
     }
     npu_io_fence();
@@ -594,6 +620,10 @@ static int wifi_rx_release(uint32_t buffer_id, enum wifi_rx_owner owner)
         npu_semaphore_release(lock, hart);
         return -1;
     }
+#if NPU_CT_NATIVE_PAIRS
+    if (owner == WIFI_RX_TDMA)
+        native_completion.pair = native_detach(buffer_id);
+#endif
     npu_mmio_write16(wifi_pool_base + wifi_pool_write * 2u, buffer_id);
     wifi_pool_write = wifi_pool_next(wifi_pool_write);
     wifi_rx_in_flight[word] &= ~bit;
@@ -665,6 +695,10 @@ static enum npu_wifi_rx_work_result wifi_rx_enqueue_host(uint32_t selector,
         result = NPU_WIFI_RX_WORK_INVALID;
         goto release_work;
     }
+#if NPU_CT_NATIVE_PAIRS
+    if (owner == WIFI_RX_TDMA)
+        native_completion.pair = native_detach(packet->buffer_id);
+#endif
     wifi_rx_tdma_owned[word] &= ~bit;
     wifi_rx_ba_owned[word] &= ~bit;
     wifi_rx_queued[word] |= bit;
@@ -822,6 +856,31 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
         npu_semaphore_release(lock, hart);
         return NPU_WIFI_RX_WORK_INVALID;
     }
+#if NPU_CT_NATIVE_PAIRS
+    uint32_t native_message = 0x7f4087ffu;
+    uint32_t native_slot = 0u;
+    uintptr_t pair_lock = native_lock(&granted);
+    if (!granted) {
+        npu_semaphore_release(lock, hart);
+        return NPU_WIFI_RX_WORK_RETRY;
+    }
+    if (length >= 6u && npu_ct_gateway_destination(packet->address + offset)) {
+        if (npu_ct_bridge_packet_supported(packet->address, packet->length, header_length))
+            native_message = 0x7f8087ffu;
+    } else {
+        native_slot = native_match(selector, packet, header_length);
+    }
+    if (native_message != 0x7f8087ffu && !native_slot) {
+        native_unlock(pair_lock);
+        npu_semaphore_release(lock, hart);
+        return NPU_WIFI_RX_WORK_EMPTY;
+    }
+    if (native_slot) {
+        ++native_state->pairs[native_slot - 1u].inflight;
+        native_state->buffers[buffer_id].pair = native_slot;
+    }
+    native_unlock(pair_lock);
+#endif
 #if NPU_CT_SHORT_PAD
     /* Only the successful submitter owns this slot. Leave RXD, BA and host
      * lengths unchanged; TDMA alone consumes the zeroed Ethernet padding. */
@@ -851,7 +910,9 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
      * accounting identical to the original TDMA descriptor template.
      * Rewrite every owned slot, including its next reuse, before publish. */
     uint32_t message = 0x7f4087ffu;
-#if NPU_CT_TDMA_BANK == 1
+#if NPU_CT_NATIVE_PAIRS
+    message = native_message;
+#elif NPU_CT_TDMA_BANK == 1
     message = 0x7f8087ffu;
 #else
     if (length >= 6u && npu_ct_gateway_destination(packet->address + offset))
@@ -887,6 +948,10 @@ enum npu_wifi_rx_work_result npu_wifi_rx_tdma_submit(uint32_t selector,
 
 enum npu_wifi_rx_work_result npu_wifi_rx_tdma_complete(void)
 {
+#if NPU_CT_NATIVE_PAIRS
+    if (native_completion.pending)
+        return native_completion_finish();
+#endif
 #if NPU_CT_TDMA_BANK
     if (wifi_rx_tdma_base == 0u)
         return NPU_WIFI_RX_WORK_EMPTY;
@@ -949,6 +1014,10 @@ enum npu_wifi_rx_work_result npu_wifi_rx_tdma_complete(void)
         status = wifi_rx_release(buffer_id, WIFI_RX_TDMA);
         if (status == NPU_WIFI_RX_RETRY)
             return NPU_WIFI_RX_WORK_RETRY;
+#if NPU_CT_NATIVE_PAIRS
+        if (status != 0 && native_state && native_state->buffers[buffer_id].pair)
+            return NPU_WIFI_RX_WORK_RETRY;
+#endif
         if (status == 0) {
             if ((completion & NPU_WIFI_TDMA_DONE_RELEASE) != 0u) {
                 wifi_stats_count(2u, NPU_WIFI_STATS_FREE_ID);
@@ -960,9 +1029,16 @@ enum npu_wifi_rx_work_result npu_wifi_rx_tdma_complete(void)
         }
     }
 acknowledge:
+#if NPU_CT_NATIVE_PAIRS
+    native_completion.result = status == 0 ? NPU_WIFI_RX_WORK_DONE : NPU_WIFI_RX_WORK_DROPPED;
+    native_completion.done_base = done_base;
+    native_completion.pending = 1u;
+    return native_completion_finish();
+#else
     npu_io_fence();
     npu_mmio_write32(done_base + NPU_WIFI_TDMA_DONE_FIFO, NPU_WIFI_TDMA_DONE_POP);
     return status == 0 ? NPU_WIFI_RX_WORK_DONE : NPU_WIFI_RX_WORK_DROPPED;
+#endif
 }
 
 static uint8_t wifi_rx_header_length(uint32_t rxd1)
@@ -981,14 +1057,20 @@ static enum npu_wifi_rx_work_result wifi_rx_route_bridge(uint32_t selector,
     if (!wifi_rx_bridge_enabled ||
         (selector == 0u && wifi_rx_band0_force == 1u && wifi_state.force_to_cpu != 0u))
         return wifi_rx_enqueue_host(selector, packet, 0u, 0u, 0, owner);
-#if NPU_CT_BRIDGE_GUARD
+#if NPU_CT_BRIDGE_GUARD && !NPU_CT_NATIVE_PAIRS
     if (!npu_ct_bridge_packet_supported(packet->address, packet->length, header_length))
         return wifi_rx_enqueue_host(selector, packet, 0u, 0u, 0, owner);
 #endif
     if (wifi_rx_tdma_base == 0u)
         return NPU_WIFI_RX_WORK_RETRY;
 #if NPU_CT_SHORT_PAD
+#if NPU_CT_NATIVE_PAIRS
+    enum npu_wifi_rx_work_result result = wifi_rx_tdma_submit(selector, packet, header_length, owner, route, 72u);
+    return result == NPU_WIFI_RX_WORK_EMPTY ?
+        wifi_rx_enqueue_host(selector, packet, 0u, 0u, 0, owner) : result;
+#else
     return wifi_rx_tdma_submit(selector, packet, header_length, owner, route, 72u);
+#endif
 #else
     return wifi_rx_tdma_submit(selector, packet, header_length, owner, route);
 #endif
@@ -1601,6 +1683,14 @@ enum npu_wifi_rx_result npu_wifi_rx_process_chain(uint32_t selector)
         npu_semaphore_release(work_lock, hart);
         return NPU_WIFI_RX_RETRY;
     }
+#if NPU_CT_NATIVE_PAIRS
+    uintptr_t pair_lock = native_lock(&granted);
+    if (!granted) {
+        npu_semaphore_release(pool_lock, hart);
+        npu_semaphore_release(work_lock, hart);
+        return NPU_WIFI_RX_RETRY;
+    }
+#endif
     uint16_t new_ids[NPU_WIFI_RX_CHAIN_MAX];
     bool reserved = (merge || slots == needed) && wifi_rx_reserve_chain(&chain, needed, new_ids);
     bool accepted = reserved && slots == needed;
@@ -1648,6 +1738,9 @@ enum npu_wifi_rx_result npu_wifi_rx_process_chain(uint32_t selector)
                              (cursor->packet_base + ((uint32_t)id << NPU_WIFI_PACKET_SHIFT)));
         }
         npu_io_fence();
+#if NPU_CT_NATIVE_PAIRS
+        native_take(selector, chain.ids[fragment], 0u, false);
+#endif
         wifi_rx_rearm(descriptor, chain.controls[fragment]);
         index = (index + 1u) % rx->count;
     }
@@ -1671,6 +1764,9 @@ enum npu_wifi_rx_result npu_wifi_rx_process_chain(uint32_t selector)
                          chain.next == 0u ? rx->count - 1u : chain.next - 1u);
     }
     npu_io_fence();
+#if NPU_CT_NATIVE_PAIRS
+    native_unlock(pair_lock);
+#endif
     npu_semaphore_release(pool_lock, hart);
     npu_semaphore_release(work_lock, hart);
     return accepted ? NPU_WIFI_RX_PACKET : NPU_WIFI_RX_REUSED;
@@ -2479,6 +2575,9 @@ void npu_mailbox_init(void)
     if (!wifi_state.hwnat.ready)
         wifi_state.hwnat.parameter = UINT32_MAX;
     npu_mbox_register(1u, NPU_WIFI_HWNAT_INIT_ID, wifi_config_handler);
+#if NPU_CT_NATIVE_PAIRS
+    npu_mbox_register(1u, 34u, native_mailbox);
+#endif
     for (uint32_t function_id = 19u; function_id <= 28u; ++function_id)
         npu_mbox_register(1u, function_id, wifi_empty_set_handler);
     npu_mbox_register(3u, 0u, wifi_empty_query_handler);

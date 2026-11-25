@@ -13,8 +13,8 @@ FPORT 位于 `[23:20]`：4 为 PPE1，8 为 PPE2。启用后，每次提交在�
 锁和 buffer owner 检查成功后重写该字段，再发布 producer。NBQ、meter 和
 accounting 字段维持原值。同一个环槽复用时重新选择目标 bank。
 
-profile 2 复用现有 FE 本机 MAC 双读检查。此选项只改变入口 bank；native
-MAC-pair 的准入、授权和硬件表项生命周期由后续实现提供。
+profile 2 复用现有 FE 本机 MAC 双读检查。此选项只改变入口 bank；
+`CT_NATIVE_PAIRS=1` 的逐包准入与撤销见 [native MAC pair](native-pair-gate.md)。
 
 PPE1 和 PPE2 各自持有独立的完成窗口，地址间隔 `0x1000`：
 

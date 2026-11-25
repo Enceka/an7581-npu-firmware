@@ -5,7 +5,11 @@
 #include <stdint.h>
 
 #define NPU_MBOX_FUNC_TYPE_COUNT 5u
+#if NPU_CT_NATIVE_PAIRS
+#define NPU_MBOX_TYPE1_COUNT 35u
+#else
 #define NPU_MBOX_TYPE1_COUNT 31u
+#endif
 #define NPU_MBOX_TYPE3_COUNT 10u
 
 typedef uint32_t (*npu_mbox_handler_t)(uint32_t function_id,
