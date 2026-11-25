@@ -1243,7 +1243,7 @@ static enum npu_wifi_rx_work_result wifi_rx_ba_receive(uintptr_t ba, uint32_t se
     return result;
 }
 
-static inline __attribute__((always_inline)) void wifi_rx_statistics_add(volatile uint32_t counter[2], uint32_t increment)
+static void wifi_rx_statistics_add(volatile uint32_t counter[2], uint32_t increment)
 {
     uint32_t previous = counter[0];
     uint32_t current = previous + increment;
@@ -1254,13 +1254,14 @@ static inline __attribute__((always_inline)) void wifi_rx_statistics_add(volatil
 }
 
 static void wifi_rx_statistics_record(uint32_t selector, uint32_t rxd1, uint32_t rxd2,
-                                       uint32_t header, uint32_t length, struct npu_wifi_rx_route *route)
+                                       uint32_t length, struct npu_wifi_rx_route *route)
 {
     if (route->counted_stages & WIFI_COUNTED_RX_STATISTICS)
         return;
-    /* The untranslated layout removes 16 header bytes and adds 18 bytes of
-     * overhead, giving the same header + 2 total as the translated layout. */
-    uint32_t overhead = header + 2u;
+    uint32_t header = wifi_rx_header_length(rxd1);
+    if ((rxd1 & NPU_WIFI_RXD_GROUP4_PRESENT) == 0u)
+        header -= 16u;
+    uint32_t overhead = header + ((rxd1 & NPU_WIFI_RXD_GROUP4_PRESENT) != 0u ? 2u : 18u);
     if (length < overhead)
         return;
     route->counted_stages |= WIFI_COUNTED_RX_STATISTICS;
@@ -1294,9 +1295,8 @@ static enum npu_wifi_rx_work_result wifi_rx_route_classified(uint32_t selector,
     npu_io_fence();
     uint32_t rxd1 = npu_mmio_read32(packet->address + 4u);
     uint32_t rxd2 = npu_mmio_read32(packet->address + 8u);
-    uint8_t header = wifi_rx_header_length(rxd1);
     if (wifi_rx_test_noba == 0u)
-        wifi_rx_statistics_record(selector, rxd1, rxd2, header, packet->length, route);
+        wifi_rx_statistics_record(selector, rxd1, rxd2, packet->length, route);
     if ((rxd2 & NPU_WIFI_RXD_ERROR) != 0u) {
         wifi_stats_stage(selector, NPU_WIFI_STATS_RXD_ERROR, route, WIFI_COUNTED_PARSE);
         goto host;
@@ -1306,6 +1306,7 @@ static enum npu_wifi_rx_work_result wifi_rx_route_classified(uint32_t selector,
             wifi_stats_stage(selector, NPU_WIFI_STATS_PARSE_OR_TDMA, route, WIFI_COUNTED_PARSE);
         goto host;
     }
+    uint8_t header = wifi_rx_header_length(rxd1);
     if (packet->length <= (uint32_t)header + 2u)
         goto host;
     route->header_length = header;
