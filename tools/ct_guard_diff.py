@@ -38,6 +38,8 @@ def main():
     _, check = pair.make()
     profile = int.from_bytes(check.cpu.mem_read(pair.symbols['npu_ct_bridge_guard_profile'], 4), 'little')
     assert profile in (1, 2)
+    short_symbol = pair.symbols.get('npu_ct_short_pad_profile')
+    short_pad = bool(short_symbol and int.from_bytes(check.cpu.mem_read(short_symbol, 4), 'little'))
 
     def frame(family, ds=0, length=214, label=0, protocol=None, version=None):
         packet = bytearray(max(72, length))
@@ -49,6 +51,9 @@ def main():
 
     route_count = 0
     for selector, family, ds, length in itertools.product(range(2), (4, 6), (0, 1, 2, 3, 184, 255), (60, 71, 72, 214)):
+        # Successful short padding has its own byte/ownership oracle.
+        if short_pad and family == 6 and length < 72 and ds == 0:
+            continue
         pair.wifi_rx_route(selector, 'tdma', ethernet=frame(family, ds, length), guard_to_host=length < 72 or ds != 0)
         route_count += 1
     for selector, groups, family in itertools.product(range(2), range(16), (4, 6)):
@@ -64,6 +69,8 @@ def main():
     steps = (100, ('amsdu', 103, 3), ('amsdu', 103, 2), ('amsdu', 103, 1), 101, 102,
              105, ('bar', 105), 107, ('scan', 11))
     for selector, family, ds, length in itertools.product(range(2), (4, 6), (0, 2, 184), (71, 72)):
+        if short_pad and family == 6 and length < 72 and ds == 0:
+            continue
         pair.wifi_rx_ba(selector, (8, 99), steps, bridge=True, ethernet=frame(family, ds, length))
         ba_count += 1
     gateway_count = 0
@@ -75,7 +82,7 @@ def main():
             packet[:6] = bytes.fromhex('d069ff1a46cd')
             routed.wifi_rx_route(selector, 'tdma', ethernet=bytes(packet), fe_mac=(bank, 0xd069ff, 0x1a46cd))
             gateway_count += 1
-    result = dict(passed=True, elf_sha256=hashlib.sha256(elf_bytes).hexdigest(), ct_bridge_guard_profile=profile,
+    result = dict(passed=True, elf_sha256=hashlib.sha256(elf_bytes).hexdigest(), ct_bridge_guard_profile=profile, ct_short_pad=short_pad,
                   guarded_stock_sha256=hashlib.sha256(patched).hexdigest(),
                   route_cases=route_count, ba_sequences=ba_count, routed_gateway_cases=gateway_count,
                   compared='host/TDMA descriptors, ownership, BA reorder, A-MSDU, BAR, timeout, RX statistics')

@@ -233,8 +233,22 @@ WA查询配对实验后，设备恢复IFC57和正式bb7f170载荷，最新启动
 
 重建RAM loader此前固定不发布CT guard ready，阻挡无线桥流建立PPE BND。新增可选公共pre-TDMA保护并按ELF和固件SHA验证发布能力后，Mac与已连接的215建立IPv4/IPv6无线桥接BND。profile2进一步通过FE精确本机MAC保留既有路由ECN快路径：默认TCP无线→LAN1为1481 Mbps、反向1839 Mbps；两向数据软件计数停止。无线IPv6无ECN测试为725/686 Mbps、稳态数据与ACK均停止进入host。完整RX统计和GET2仍启用，详细边界和实机记录见[CT桥保护](ct-bridge-guard.md)。
 
+### 成对统计更新候选的 A/B/A
+
+profile2 的新候选将 packet/bytes 两次调用合成共享 noinline helper，复用地址计算并专化包数进位，普通type0路径572→561条指令，代码20160→20124字节。5485原厂对照、1574边界检查、402次逐字节副作用和即时GET2对照、480组进位边界、guard专项及三个八核冷启动通过，63个DATA/BSS符号布局保持。候选ELF `abbc8b94a1f11d73934b22ce7e047a9f6b233bf9e5b6494078b0afcc3856b5b0`。
+
+默认ECN单流20秒按A/B/A上板：原profile2上行1481 Mbps，候选1503/1494 Mbps，回切原profile2为1481/1493 Mbps。候选下行1843 Mbps。上行候选CPU17.43/17.19%，回切为14.32/14.98%；两版数据均硬件转发、短ACK继续host。候选前后共32次GET1/4次GET2通过，统计值持续增长。吞吐落在相同区间，本轮保留原统计实现；纯补丁及离线报告留在`build/npu-rx-stats-paired-profile2/`，实机汇总为`build/private-ram-trials/ct-mailbox950-npu-stats-paired/board-acceptance.json`。
+
+### 无线短帧补齐实机通过
+
+`CT_SHORT_PAD=1 CT_BRIDGE_GUARD=2` 在公共无线桥接路径中将 TDMA Ethernet 长度补至72，保留真实 RXD、IP/UDP 和 host 长度。普通、BA、A-MSDU、BAR、timeout、所有权失败与重试均完成离线验证，默认关闭时产物与原 profile2 逐字节相同。
+
+2026-11-25 RAM 启动 `134b3408-af4b-40d1-822b-dc3395273486`，Mac en0 与手机215无线互传的 UDP16 双向15626/15628包零丢失，均建立BND，稳态软件计数停止。IPv4无ECN TCP为732/583 Mbps，数据和短ACK两向均卸载，CPU3.25/3.63%；IPv6为727/694 Mbps，两向同样卸载。默认ECN TCP为250/209 Mbps，短ACK卸载、带ECN数据仍由DS guard送host。IPv4/IPv6五阶段DS切换及16次GET1、2次GET2全部通过。镜像、实现和证据详见[短帧补齐](ct-short-padding.md)。
+
+手机与LAN1的默认TCP精确临时NAT路由对照为下载1653、上传1046 Mbps，两次数据均进入硬件转发，测试后临时表删除。同网段LAN1↔手机约921/313 Mbps，即使关闭ECN仍约917/321 Mbps且无BND：现有`airoha_ppe_ct_bridge_paths()`仅允许两端无线，后续需补齐混合端口准入和撤销。无线互传与有线路由结果分别记录。
+
 ## 下一批验收
 
-1. 推进NPU短帧补齐：在独占RX buffer中补齐TDMA Ethernet长度，同时保留IP/UDP和host回复真实长度；先验证普通、BA、A-MSDU、BAR、timeout及失败重试的所有权，再以短UDP和默认TCP验收。原始WA作为固定基线。
-2. 优化常驻RX统计的调用和计算开销，保持GET2即时值、计数回绕和写入顺序；对新候选做同profile2实机往返对照。桥接非零DS/ECN仍走host，继续查明确的逐包DS保留路径。
+1. 无线RX短帧补齐已通过，继续推进LAN1入站短ACK的FE→NPU补齐转发；当前GDM4 IFC57仍送host，原始WA作为固定基线。
+2. 桥接非零DS/ECN仍走host，先以冷RAM观察原生L2B学习，再验证逐包DS保留和授权撤销；随后接入有线/无线混合桥准入。保留现有完整统计实现，成对统计候选A/B/A已完成。
 3. PonWrt host mailbox顺序和容量、正式GET1/2/9已完成验收。桥诊断selector0已完成真实DMA串口验收；selector2真实生产与释放链已实现，后续推进hart7接入、IPv6分片、一般隧道和FE初始化的资源所有权验证。

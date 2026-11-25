@@ -38,6 +38,15 @@ def main():
                 raise SystemExit('Unknown CT bridge guard profile')
             guard_enabled = bool(value)
             guard_profile = value
+        short_symbol = elf.get_section_by_name('.symtab').get_symbol_by_name('npu_ct_short_pad_profile')
+        short_pad = 0
+        if short_symbol:
+            symbol = short_symbol[0]
+            section = elf.get_section(symbol['st_shndx'])
+            offset = symbol['st_value'] - section['sh_addr']
+            short_pad = int.from_bytes(section.data()[offset:offset + 4], 'little')
+            if short_pad not in (0, 1) or short_pad and not guard_enabled:
+                raise SystemExit('Unknown or unguarded CT short padding profile')
         if (elf.elfclass != 32 or not elf.little_endian or elf['e_machine'] != 'EM_RISCV' or
                 elf['e_entry'] != 0x84000000 or text['sh_addr'] != elf['e_entry'] or
                 text['sh_size'] > 0x18000 or text.data() != code.read_bytes() or len(loads) != 1 or
@@ -56,6 +65,7 @@ def main():
         'elf': describe(elf_path),
         'ct_bridge_guard': guard_enabled,
         'ct_bridge_guard_profile': guard_profile,
+        'ct_short_pad': bool(short_pad),
         'code': {**describe(code), 'npu_address': '0x84000000'},
         'data': {**describe(data), 'npu_address': '0x3e900000', 'host_address': '0x1e900000'},
     }

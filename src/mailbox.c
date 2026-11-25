@@ -10,6 +10,9 @@
 #define NPU_CT_BRIDGE_GUARD 0
 #endif
 const uint32_t npu_ct_bridge_guard_profile = NPU_CT_BRIDGE_GUARD;
+#if NPU_CT_SHORT_PAD
+const uint32_t npu_ct_short_pad_profile = NPU_CT_SHORT_PAD;
+#endif
 
 #define NPU_MAILBOX_BASE 0x1ec0c000u
 #define NPU_SEMAPHORE_BASE 0x1ec03000u
@@ -761,12 +764,22 @@ int npu_wifi_rx_tdma_start(void)
 static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
                                                        const struct npu_wifi_rx_packet *packet,
                                                        uint32_t header_length, enum wifi_rx_owner owner,
-                                                       struct npu_wifi_rx_route *route)
+                                                       struct npu_wifi_rx_route *route
+#if NPU_CT_SHORT_PAD
+                                                       , uint32_t minimum_length
+#endif
+                                                       )
 {
     if (wifi_rx_tdma_base == 0u || !wifi_rx_valid_packet(selector, packet) ||
         packet->length < 2u || header_length >= packet->length - 2u)
         return NPU_WIFI_RX_WORK_INVALID;
 
+#if NPU_CT_SHORT_PAD
+    uint32_t offset = header_length + 2u;
+    uint32_t length = packet->length - offset;
+    if (minimum_length == 72u && offset > NPU_WIFI_RX_DESC_LENGTH - 72u)
+        return NPU_WIFI_RX_WORK_INVALID;
+#endif
     uintptr_t registers = NPU_WIFI_TDMA_BASE + selector * NPU_WIFI_TDMA_RING_STRIDE;
     uint32_t index = wifi_rx_tdma_next[selector];
     uint32_t consumer = npu_mmio_read32(registers + 12u);
@@ -790,6 +803,14 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
         npu_semaphore_release(lock, hart);
         return NPU_WIFI_RX_WORK_INVALID;
     }
+#if NPU_CT_SHORT_PAD
+    /* Only the successful submitter owns this slot. Leave RXD, BA and host
+     * lengths unchanged; TDMA alone consumes the zeroed Ethernet padding. */
+    if (minimum_length == 72u && length < 72u) {
+        for (uint32_t cursor = packet->length; cursor < offset + 72u; ++cursor)
+            npu_mmio_write8(packet->address + cursor, 0u);
+    }
+#endif
     wifi_stats_stage(selector, NPU_WIFI_STATS_PARSE_OR_TDMA, route, WIFI_COUNTED_TDMA);
     uint32_t word = buffer_id / 32u;
     uint32_t bit = 1u << (buffer_id % 32u);
@@ -802,11 +823,17 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
     npu_io_fence();
     npu_semaphore_release(lock, hart);
 
+#if !NPU_CT_SHORT_PAD
     uint32_t offset = header_length + 2u;
     uint32_t length = packet->length - offset;
+#endif
     npu_mmio_write32(slot + 16u, NPU_WIFI_PACKET_WINDOW | (buffer_id << 14u));
     npu_mmio_write32(slot + 8u, NPU_WIFI_PACKET_WINDOW | ((packet->address + offset) & NPU_WIFI_PACKET_MASK));
+#if NPU_CT_SHORT_PAD
+    npu_mmio_write32(slot + 4u, length < minimum_length ? minimum_length : length);
+#else
     npu_mmio_write32(slot + 4u, length < 60u ? 60u : length);
+#endif
     wifi_stats_count(selector, NPU_WIFI_STATS_TDMA_SUBMIT);
     npu_io_fence();
     index = (index + 1u) & (NPU_WIFI_TDMA_RING_SIZE - 1u);
@@ -819,7 +846,11 @@ enum npu_wifi_rx_work_result npu_wifi_rx_tdma_submit(uint32_t selector,
                                                      const struct npu_wifi_rx_packet *packet,
                                                      uint32_t header_length)
 {
+#if NPU_CT_SHORT_PAD
+    return wifi_rx_tdma_submit(selector, packet, header_length, WIFI_RX_CALLER, 0, 60u);
+#else
     return wifi_rx_tdma_submit(selector, packet, header_length, WIFI_RX_CALLER, 0);
+#endif
 }
 
 enum npu_wifi_rx_work_result npu_wifi_rx_tdma_complete(void)
@@ -902,7 +933,11 @@ static enum npu_wifi_rx_work_result wifi_rx_route_bridge(uint32_t selector,
 #endif
     if (wifi_rx_tdma_base == 0u)
         return NPU_WIFI_RX_WORK_RETRY;
+#if NPU_CT_SHORT_PAD
+    return wifi_rx_tdma_submit(selector, packet, header_length, owner, route, 72u);
+#else
     return wifi_rx_tdma_submit(selector, packet, header_length, owner, route);
+#endif
 }
 
 static uintptr_t wifi_rx_ba_entry(uint32_t wcid, uint32_t tid)

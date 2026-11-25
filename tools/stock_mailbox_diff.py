@@ -1430,7 +1430,7 @@ class FirmwarePair:
         return compare
 
     def wifi_rx_route(self, selector, behavior, header_groups=0, rxtype=0, station_id=None, statistics_overflow=False,
-                      ethernet=None, guard_to_host=False, fe_mac=None):
+                      ethernet=None, guard_to_host=False, fe_mac=None, minimum_frame=0):
         fast = not behavior.startswith('normal_') and behavior != 'ba_pending'
         limited = behavior == 'limited'
         disabled = behavior in ('disabled', 'host_full', 'release_retry')
@@ -1556,7 +1556,7 @@ class FirmwarePair:
         assert logs[0] == logs[1], (selector, behavior, header_groups, logs)
         assert rebuilt.call(release, old_id) == 0xFFFFFFFF
         if hardware and not dropped:
-            assert rebuilt.cpu.mem_read(tdma_slot + 4, 4) == struct.pack('<I', length - header - 2)
+            assert rebuilt.cpu.mem_read(tdma_slot + 4, 4) == struct.pack('<I', max(minimum_frame, length - header - 2))
         elif not dropped:
             assert rebuilt.cpu.mem_read(work_slot + 10, 3) == bytes([3, 0, limited])
 
