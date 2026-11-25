@@ -516,6 +516,51 @@ class FirmwarePair:
                 guards += 1
         return cases, guards
 
+    def wifi_empty_controls(self, synchronous):
+        stock, rebuilt = self.make(status=int(synchronous))
+        stock.cpu.mem_write(GLOBAL, self.stock_data)
+        stock.word(STOCK_GP - 0x728, CODE + 0x2804)
+        rebuilt.call(self.symbols['npu_mailbox_init'])
+        queries = ((0, 12, 0xa396), (6, 12, 0xa18a), (7, 12, 0xa1c8), (8, 8, 0xa5a8))
+        setters = tuple(zip(range(19, 29), (12, 12, 12, 12, 12, 24, 12, 10, 8, 12),
+                            (0xa072, 0xa03c, 0x9fde, 0x9fc8, 0x9fb6,
+                             0xa088, 0xa0a6, 0xa0d8, 0xa124, 0xa158)))
+        cases = guards = 0
+        state = self.symbols['wifi_state']
+        preserved_state = bytes(range(68))
+        rebuilt.cpu.mem_write(state, preserved_state)
+        for header, controls, table in ((0x30, queries, 0xdc), (0x10, setters, 0x108)):
+            for function_id, minimum, entry in controls:
+                assert struct.unpack_from('<I', self.stock_data, table + function_id * 4)[0] == CODE + entry
+                for selector, length in itertools.product(range(16), (minimum, 0x1250)):
+                    message = struct.pack('<II', 0xcafe0000 | header | selector, function_id)
+                    message += b'\xa5' * (length - len(message))
+                    expected = bytearray(message + b'TAIL')
+                    if header == 0x30 and function_id != 8:
+                        struct.pack_into('<I', expected, 8, 0)
+                    for trace, irq in ((stock, CODE + 0x2a3c), (rebuilt, self.symbols['npu_mailbox_interrupt'])):
+                        trace.cpu.mem_write(COMMAND, message + b'TAIL')
+                        trace.registers[trace.slot] = COMMAND
+                        trace.registers[trace.slot + 4] = length
+                        trace.registers[trace.slot + 12] = int(synchronous)
+                        trace.outbound_reads = 0
+                        trace.mmio.clear()
+                        trace.call(irq, 8)
+                        assert trace.cpu.mem_read(COMMAND, len(expected)) == expected
+                    assert stock.mmio == rebuilt.mmio
+                    assert rebuilt.cpu.mem_read(state, 68) == preserved_state
+                    cases += 1
+                if not synchronous:
+                    continue
+                original = struct.pack('<II', header, function_id) + b'unchanged outputs'
+                for length in range(minimum):
+                    rebuilt.cpu.mem_write(COMMAND, original)
+                    assert rebuilt.call(self.symbols['npu_mbox_dispatch_shared'], COMMAND, length, 0) == 0
+                    assert rebuilt.cpu.mem_read(COMMAND, len(original)) == original
+                    assert rebuilt.cpu.mem_read(state, 68) == preserved_state
+                    guards += 1
+        return cases, guards
+
     def wifi_setter(self, header, function_id, payload, synchronous):
         stock, rebuilt = self.make(status=int(synchronous))
         stock.cpu.mem_write(GLOBAL, self.stock_data)
@@ -1933,6 +1978,8 @@ def main():
     counts['wifi_pcie_state'] = sum(pair.wifi_pcie_state(sync) for sync in (False, True))
     fixed_results = [pair.wifi_last_rate_and_init(sync) for sync in (False, True)]
     counts['wifi_last_rate_and_init'] = sum(result[0] for result in fixed_results)
+    empty_results = [pair.wifi_empty_controls(sync) for sync in (False, True)]
+    counts['wifi_empty_controls'] = sum(result[0] for result in empty_results)
     timer_cases = tuple(itertools.product((0, 7, 0x100, 0x107, 0x203, 0x307),
                                           (0, 0x20, 0x2000000, 0xFFEFFFFF)))
     for case in timer_cases:
@@ -2145,6 +2192,7 @@ def main():
                                      'wifi_rx_error_retry_length_and_no_wrap': 4,
                                      'wifi_hwnat_truncation': sum(result[1] for result in hwnat_results),
                                      'wifi_last_rate_and_init_truncation': sum(result[1] for result in fixed_results),
+                                     'wifi_empty_controls_truncation': sum(result[1] for result in empty_results),
                                      'wifi_rx_pool_exhaustion_and_lock': len(ring_safety_cases),
                                      'wifi_rx_single_guard_and_retry': 8,
                                      'wifi_rx_direct_dma_stall_and_release_retry': 16,

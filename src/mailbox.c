@@ -1861,6 +1861,27 @@ static uint32_t wifi_last_rate_handler(uint32_t function_id, uint32_t command_ad
     return 1u;
 }
 
+static uint32_t wifi_empty_query_handler(uint32_t function_id, uint32_t command_address,
+                                         uint32_t length, uint32_t *result)
+{
+    (void)result;
+    if (function_id == 8u)
+        return length >= 8u;
+    if (length < 12u)
+        return 0u;
+    npu_mmio_write32(command_address + 8u, 0u);
+    return 1u;
+}
+
+static uint32_t wifi_empty_set_handler(uint32_t function_id, uint32_t command_address,
+                                       uint32_t length, uint32_t *result)
+{
+    (void)command_address;
+    (void)result;
+    static const uint8_t minimum[] = {12u, 12u, 12u, 12u, 12u, 24u, 12u, 10u, 8u, 12u};
+    return function_id >= 19u && function_id <= 28u && length >= minimum[function_id - 19u];
+}
+
 static uint32_t wifi_rxdesc_base_handler(uint32_t function_id, uint32_t command_address,
                                          uint32_t length, uint32_t *result)
 {
@@ -2223,10 +2244,16 @@ void npu_mailbox_init(void)
     if (!wifi_state.hwnat.ready)
         wifi_state.hwnat.parameter = UINT32_MAX;
     npu_mbox_register(1u, NPU_WIFI_HWNAT_INIT_ID, wifi_config_handler);
+    for (uint32_t function_id = 19u; function_id <= 28u; ++function_id)
+        npu_mbox_register(1u, function_id, wifi_empty_set_handler);
+    npu_mbox_register(3u, 0u, wifi_empty_query_handler);
     npu_mbox_register(3u, NPU_WIFI_LAST_RATE_ID, wifi_last_rate_handler);
     npu_mbox_register(3u, NPU_WIFI_DBG_COUNTER_ID, wifi_debug_counter_handler);
     npu_mbox_register(3u, NPU_WIFI_WCID_DBG_COUNTER_ID, wifi_debug_counter_handler);
     npu_mbox_register(3u, NPU_WIFI_RXDESC_BASE_ID, wifi_rxdesc_base_handler);
+    npu_mbox_register(3u, 6u, wifi_empty_query_handler);
+    npu_mbox_register(3u, 7u, wifi_empty_query_handler);
+    npu_mbox_register(3u, 8u, wifi_empty_query_handler);
 }
 
 void npu_mailbox_interrupt(uint32_t source)
