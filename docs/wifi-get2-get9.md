@@ -48,6 +48,11 @@ path. Seeded source/reply tests exercise both halves across all groups.
 
 GET 2 uses volatile 32-bit words shared between RX and the mailbox hart; it
 keeps the stock low/high read sequence rather than introducing a blocking lock.
+Hart 1 is the sole RX writer. Each update reads the low word once, adds the
+increment in a register and writes the low word once. Only a carry reads and
+increments the high word. This reduces the ordinary no-carry update from four
+SRAM reads and two writes to one read and one write, while preserving modulo
+64-bit addition and the existing GET 2 source layout and read sequence.
 Ordinary RX differential checks run after every completed classification and
 every BA, BAR, scan and delete-station action. During a deliberately held
 rebuild-only publication lock, three extra retries preserve every statistics

@@ -1246,8 +1246,11 @@ static enum npu_wifi_rx_work_result wifi_rx_ba_receive(uintptr_t ba, uint32_t se
 static void wifi_rx_statistics_add(volatile uint32_t counter[2], uint32_t increment)
 {
     uint32_t previous = counter[0];
-    counter[0] += increment;
-    counter[1] += counter[0] < previous;
+    uint32_t current = previous + increment;
+    counter[0] = current;
+    /* Hart 1 owns RX updates; only a low-word carry changes the high word. */
+    if (current < previous)
+        ++counter[1];
 }
 
 static void wifi_rx_statistics_record(uint32_t selector, uint32_t rxd1, uint32_t rxd2,
