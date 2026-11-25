@@ -62,3 +62,17 @@ Mac 默认 ECN 的无线→LAN1 为1481 Mbps，LAN1→无线为1839 Mbps，物�
 Mac与215的IPv6 TCP测试socket关闭ECN后为725/686 Mbps，双向BND及稳态两向软件计数停止；CPU较空闲分别增加0.88/0.84个百分点。IPv6 UDP1200字节、10 Mbps双向零丢包，下行逐包hop-limit64/DS0。IPv4、IPv6各完成同tuple的`0→184→187→3→0`标记切换，各阶段521包，非零阶段完整保留标记，最终DS0阶段host采包为0，同一BND保持，采集及计数器均已清理。
 
 同内核编译的只读getter模块完成16次GET1、2次GET2，序号和快照全部一致，GET2为4680字节，随后卸载。证据为`build/npu-mailbox-live-scoped2/board-summary.json`、`build/npu-0290dd5-fJ45Mo/image/scoped2-*`、`build/private-ram-trials/npu-scoped2-v6-noecn-1795607613599469000/`、`npu-scoped2-ds-v4-1795607745764050000/`、`npu-scoped2-ds-v6-1795607773184747000/`。
+
+## 原生 L2B 学习与完整回退
+
+短帧补齐验收后，以同一 NPU、WA、initramfs 和 IFC57 制作只观察原生二层学习的冷 RAM 镜像。独立 DT 开关 `airoha,connac2-ram-l2b-learn-only` 在空表启动后只增加两个 PPE FLOW 的 bit15，`0x3200 → 0xb200`；继续使用现代 80 字节行布局。软件 insert 和 commit 两层拒绝 type2 绑定，停机只清理本次拥有的 UNB 行并恢复寄存器。内核候选通过 170 项真实 C 状态、故障和恢复检查，局部编译零警告。
+
+实机 boot ID 为 `50069ac5-21bf-473e-8e1c-2de69e0bdcdd`，FIT SHA-256 为 `4081dca8a4057ee7028a82d43caf35da5f9d05bb15bfc38a17bb829961d6b1f6`。36 项 FE 寄存器双读稳定，相较补短帧基线仅 `0x1fb50e04` 与 `0x1fb51e04` 变化；两 bank 的 EtherType selector 控制及全部值保持零。仅启用 bit15 即产生原生 L2B UNB 行，无需修改 EtherType selector。
+
+Mac en0 无线 MAC → 手机无线 MAC 固定使用槽 `00268`，反向使用 `00900`。同方向的 IPv4、IPv6、TCP、UDP 共用该 MAC 行。LAN1 与手机之间以及 LAN1 到网关 MAC 的管理连接也产生原生行。整个观察阶段 type2 BND 数为零，IPv4/IPv6 UDP1200、10 Mbps 测试分别收到 20836/20837 包，零丢包。无线 TCP 软件转发对照约 250 Mbps（测试 socket 关闭 ECN）和 227 Mbps（默认 ECN）。
+
+这确定了后续控制面的粒度：原生行需要独立的有向 MAC 对授权，逐包检查实际入口身份，并在站点或 FDB 变化前同步撤销；现有五元组 cookie 继续服务路由路径。网关 MAC 也命中原生学习，因此二层与路由需分别选择 PPE bank 或采用经过验证的等效分类机制。
+
+观察结束后串口记录 `CT PPE cleared rows bank0=41 bank1=4` 和 `CT PPE shutdown: banks restored`。恢复已验收短帧 FIT `0b9575ee79e9901ca5d9dc8528b5fe6a84ec87a86b7308a9e66e808464479b7b`，boot ID 为 `150affa8-96fe-45c6-973a-fcf129b0fa8a`。恢复后的 36 项寄存器逐项等于观察前基线，两 FLOW 均为 `0x3200`，WED `state=3 error=0`；Mac 和手机重新授权关联，临时采集模块已卸载，NAND 保持禁用。
+
+原始记录在工作区 `build/private-ram-trials/ct-mailbox950-npu-l2b-learn/board-acceptance.json`、`npu-l2b-learn-{v4,v6,default}-*/` 和 `build/npu-l2b-capture/{shortpad-baseline,learn-only-start,learn-only-final,shortpad-restored}/`。观察补丁和产物保留在隔离 build 目录，原生绑定仍待下一阶段实现与实机验收。

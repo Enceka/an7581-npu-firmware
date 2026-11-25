@@ -250,5 +250,5 @@ profile2 的新候选将 packet/bytes 两次调用合成共享 noinline helper�
 ## 下一批验收
 
 1. 无线RX短帧补齐已通过，继续推进LAN1入站短ACK的FE→NPU补齐转发；当前GDM4 IFC57仍送host，原始WA作为固定基线。
-2. 桥接非零DS/ECN仍走host，先以冷RAM观察原生L2B学习，再验证逐包DS保留和授权撤销；随后接入有线/无线混合桥准入。保留现有完整统计实现，成对统计候选A/B/A已完成。
+2. 桥接非零DS/ECN仍走host。冷RAM原生L2B观察已完成：只开FLOW bit15即产生按有向MAC共享的UNB行，IPv4/IPv6/TCP/UDP共用，回退后36项寄存器与基线一致，详见[原生学习记录](ct-bridge-guard.md#原生-l2b-学习与完整回退)。下一阶段实现逐包入口身份校验、独立MAC对授权及同步撤销，并分离网关路由的PPE选择；随后验证逐包DS保留。有线/无线混合桥准入候选已通过离线检查，待有线入口逐包DS控制接入后上板。保留现有完整统计实现，成对统计候选A/B/A已完成。
 3. PonWrt host mailbox顺序和容量、正式GET1/2/9已完成验收。桥诊断selector0已完成真实DMA串口验收；selector2真实生产与释放链已实现，后续推进hart7接入、IPv6分片、一般隧道和FE初始化的资源所有权验证。
