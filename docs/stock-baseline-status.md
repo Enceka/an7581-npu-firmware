@@ -229,8 +229,12 @@ PonWrt `71eac7e`（补丁 950）把每核 coherent mailbox 从 256 扩至 8192 �
 
 WA查询配对实验后，设备恢复IFC57和正式bb7f170载荷，最新启动 `3f4b4b8d-00ae-4154-991a-e780826c36a7`；16次GET1、2次GET2均通过，回复长度4680，临时验收模块卸载。WED为state3/error0，bridge仅保留原flow-add规则，诊断查询模块已移除，MTD为空，默认网络en4。汇总为 `build/wa0-query-capture/board-comparison.json`；本轮未写NAND。
 
+### 重建 NPU 无线桥接准入
+
+重建RAM loader此前固定不发布CT guard ready，阻挡无线桥流建立PPE BND。新增可选公共pre-TDMA保护并按ELF和固件SHA验证发布能力后，Mac与已连接的215建立IPv4/IPv6无线桥接BND。profile2进一步通过FE精确本机MAC保留既有路由ECN快路径：默认TCP无线→LAN1为1481 Mbps、反向1839 Mbps；两向数据软件计数停止。无线IPv6无ECN测试为725/686 Mbps、稳态数据与ACK均停止进入host。完整RX统计和GET2仍启用，详细边界和实机记录见[CT桥保护](ct-bridge-guard.md)。
+
 ## 下一批验收
 
-1. 继续收窄 [短包 CPU 旁路](ack-ppe-reason.md) 的根因。57/58 字节入口分流已有可逆对照；首71已抓到完整 WA0 消息先归还 12 个 token0，真实 TXP 此时仍为非零 token，随后重放两个正常尾包。下一步定位 radio/WED 的 TXFREE 生产入口及前两条 TX 的尾部状态，再以完整交付、重传、稳定期 ACK 入 Linux 数及相对空闲 CPU 验收。
-2. PonWrt host mailbox 发布顺序和容量已修复，正式 GET 1/2/9 已完成实机验收。UDP 准入已定位到混合二层/路由路径先被 bridge flowtable 持有，隔离 tuple 改由 inet 接管后双向 BND。继续收窄常驻 RX 统计带来的上行开销，并验收长分片资源恢复和两台 Wi-Fi 设备间转发。
-3. 桥诊断 selector 0 已在真实 DMA 请求中得到完整串口输出；selector 1 保持离线验证，selector 2 真实生产与释放链已实现但未接 hart7。下一项为后续分片拼接、一般隧道转发、FE 初始化及资源所有权验证。Wi-Fi SET 30 的早期启动隔离条件见 [专门记录](wifi-set30-validation.md)。原厂基线实机验收后再测试自定义指令。
+1. 推进NPU短帧补齐：在独占RX buffer中补齐TDMA Ethernet长度，同时保留IP/UDP和host回复真实长度；先验证普通、BA、A-MSDU、BAR、timeout及失败重试的所有权，再以短UDP和默认TCP验收。原始WA作为固定基线。
+2. 优化常驻RX统计的调用和计算开销，保持GET2即时值、计数回绕和写入顺序；对新候选做同profile2实机往返对照。桥接非零DS/ECN仍走host，继续查明确的逐包DS保留路径。
+3. PonWrt host mailbox顺序和容量、正式GET1/2/9已完成验收。桥诊断selector0已完成真实DMA串口验收；selector2真实生产与释放链已实现，后续推进hart7接入、IPv6分片、一般隧道和FE初始化的资源所有权验证。

@@ -1,9 +1,15 @@
 #include "npu_mailbox.h"
+#include "npu_ct_guard.h"
 #include "npu_platform.h"
 #include "npu_tunnel.h"
 #include "npu_wifi_host_rx.h"
 #include "npu_wifi_rx.h"
 #include <stdbool.h>
+
+#ifndef NPU_CT_BRIDGE_GUARD
+#define NPU_CT_BRIDGE_GUARD 0
+#endif
+const uint32_t npu_ct_bridge_guard_profile = NPU_CT_BRIDGE_GUARD;
 
 #define NPU_MAILBOX_BASE 0x1ec0c000u
 #define NPU_SEMAPHORE_BASE 0x1ec03000u
@@ -890,6 +896,10 @@ static enum npu_wifi_rx_work_result wifi_rx_route_bridge(uint32_t selector,
     if (!wifi_rx_bridge_enabled ||
         (selector == 0u && wifi_rx_band0_force == 1u && wifi_state.force_to_cpu != 0u))
         return wifi_rx_enqueue_host(selector, packet, 0u, 0u, 0, owner);
+#if NPU_CT_BRIDGE_GUARD
+    if (!npu_ct_bridge_packet_supported(packet->address, packet->length, header_length))
+        return wifi_rx_enqueue_host(selector, packet, 0u, 0u, 0, owner);
+#endif
     if (wifi_rx_tdma_base == 0u)
         return NPU_WIFI_RX_WORK_RETRY;
     return wifi_rx_tdma_submit(selector, packet, header_length, owner, route);

@@ -1429,7 +1429,8 @@ class FirmwarePair:
 
         return compare
 
-    def wifi_rx_route(self, selector, behavior, header_groups=0, rxtype=0, station_id=None, statistics_overflow=False):
+    def wifi_rx_route(self, selector, behavior, header_groups=0, rxtype=0, station_id=None, statistics_overflow=False,
+                      ethernet=None, guard_to_host=False, fe_mac=None):
         fast = not behavior.startswith('normal_') and behavior != 'ba_pending'
         limited = behavior == 'limited'
         disabled = behavior in ('disabled', 'host_full', 'release_retry')
@@ -1437,6 +1438,13 @@ class FirmwarePair:
         stock, rebuilt, bases = self.wifi_rx_rings(2, (1, 0), (768, 768), True,
                                                   revision=0xF if disabled else 0x10, strap=int(disabled))
         ring_base = self.wifi_rx_tdma_prepare(stock, rebuilt)
+        if fe_mac is not None:
+            bank, high, low = fe_mac
+            for trace in (stock, rebuilt):
+                base = 0x1fb50030 + bank * 16
+                trace.word(base, high)
+                trace.word(base + 4, low)
+                trace.word(base + 8, low)
         compare_counts = self.wifi_rx_count_reader(stock, rebuilt, selector)
         old_id = 0 if selector else 768
         length = 256
@@ -1446,6 +1454,8 @@ class FirmwarePair:
         tdma_producer = TDMA + selector * 16 + 8
         route_state = FIXTURE + 8
         header = 40 + sum(size for index, size in enumerate((16, 8, 8, 72)) if header_groups & 1 << index)
+        if ethernet is not None:
+            length = header + 2 + len(ethernet)
 
         def control(header_word, function, *values):
             payload = struct.pack(f'<{2 + len(values)}I', header_word, function, *values)
@@ -1495,6 +1505,10 @@ class FirmwarePair:
             trace.cpu.mem_map(source & ~0xFFF, 0x1000)
             trace.cpu.mem_write(source, struct.pack('<5I', length, rxd1, rxd2, 0, 2))
             trace.cpu.mem_write(source + 24, struct.pack('<H6xH', 8 if behavior == 'normal_nondat' else 0x88, 0xFFF0))
+            if ethernet is not None:
+                trace.cpu.mem_write(source + header + 2, ethernet)
+            else:
+                trace.cpu.mem_write(source + header + 14, b'\x08\x00\x45\x00')
             trace.word(bases[selector] + 4, 0xC0000000 | length << 16)
             trace.word(tdma_producer + 4, 10 if behavior == 'tdma_full' else 11)
             if behavior in ('host_full', 'release_retry'):
@@ -1532,20 +1546,21 @@ class FirmwarePair:
             assert rebuilt.call(route, selector, FIXTURE, route_state) == 0xFFFFFFFE and not logs[1]
             rebuilt.blocked_semaphores.clear()
             rebuilt.cpu.mem_write(work_slot + 10, b'\x00')
-        dropped = behavior in ('host_full', 'release_retry', 'tdma_full', 'normal_no_wcid')
+        dropped = behavior in ('host_full', 'release_retry', 'normal_no_wcid') or behavior == 'tdma_full' and not guard_to_host
         dropped |= not fast and wcid == 0 and behavior not in ('normal_untranslated', 'normal_nondat') and not error
         assert rebuilt.call(route, selector, FIXTURE, route_state) == (2 if dropped else 1)
         hardware = behavior in ('tdma', 'tdma_full', 'force_last_zero', 'other_policy') or behavior == 'forced' and selector == 1
+        hardware &= not guard_to_host
         parsed = not fast and not error and behavior != 'normal_nondat'
         compare_counts((0, int(bool(error)), int(parsed) + int(hardware)))
         assert logs[0] == logs[1], (selector, behavior, header_groups, logs)
         assert rebuilt.call(release, old_id) == 0xFFFFFFFF
-        if behavior in ('tdma', 'force_last_zero', 'other_policy') or behavior == 'forced' and selector == 1:
+        if hardware and not dropped:
             assert rebuilt.cpu.mem_read(tdma_slot + 4, 4) == struct.pack('<I', length - header - 2)
         elif not dropped:
             assert rebuilt.cpu.mem_read(work_slot + 10, 3) == bytes([3, 0, limited])
 
-    def wifi_rx_ba(self, selector, initial, steps, bridge=False, station_id=None, expected_counts=None):
+    def wifi_rx_ba(self, selector, initial, steps, bridge=False, station_id=None, expected_counts=None, ethernet=None):
         stock, rebuilt, bases = self.wifi_rx_rings(2, (1, 0), (768, 768), True,
                                                   revision=0x10 if bridge else 0xF, strap=int(not bridge))
         if bridge:
@@ -1700,7 +1715,7 @@ class FirmwarePair:
                 else:
                     control(4, operation << 11 | value << 20, step)
                 continue
-            length = 256
+            length = 256 if ethernet is None else 42 + len(ethernet)
             sequence = step[1] if retry_flush or amsdu or starve or scheduled else step
             aggregation = step[2] if amsdu else 0
             source = source_base + index * 2048
@@ -1708,6 +1723,10 @@ class FirmwarePair:
             for trace in traces:
                 trace.cpu.mem_write(source, struct.pack('<5I', length, (1 << 14) | wcid, tid << 16, 0, aggregation))
                 trace.cpu.mem_write(source + 24, struct.pack('<H6xH', 0x88, sequence << 4))
+                if ethernet is not None:
+                    trace.cpu.mem_write(source + 42, ethernet)
+                else:
+                    trace.cpu.mem_write(source + 54, b'\x08\x00\x45\x00')
                 trace.word(descriptor + 4, 0xC0000000 | length << 16)
             if not scheduled:
                 stock.word(GLOBAL + (0x2DE8 if selector else 0x3740), now)

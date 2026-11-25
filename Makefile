@@ -6,14 +6,19 @@ OBJDUMP := $(CROSS)objdump
 OBJCOPY := $(CROSS)objcopy
 READELF := $(CROSS)readelf
 HOST_CC ?= cc
+CT_BRIDGE_GUARD ?= 0
+ifneq ($(filter $(CT_BRIDGE_GUARD),0 1 2),$(CT_BRIDGE_GUARD))
+$(error CT_BRIDGE_GUARD must be 0, 1 or 2)
+endif
 ARCH := rv32imc_zicsr_zifencei
 FLAGS := -march=$(ARCH) -mabi=ilp32 -mcmodel=medany -mno-relax -msmall-data-limit=0 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -Os -g -Wall -Wextra -Werror -Iinclude
 FLAGS += -B$(TOOLCHAIN)/bin/
+FLAGS += -DNPU_CT_BRIDGE_GUARD=$(CT_BRIDGE_GUARD)
 FW ?= npu_rv32.bin
 DATA ?= npu_data.bin
 OBJECTS := build/payload.o build/instructions.o build/platform.o build/uart.o build/mailbox.o build/wifi_host_rx.o build/tunnel.o
 
-.PHONY: all bootstrap inspect check evidence encoding-experiment host-test stock-diff boot-smoke ram-payload clean
+.PHONY: all bootstrap inspect check evidence encoding-experiment host-test ct-guard-test stock-diff boot-smoke ram-payload clean
 all: build/libnpu-payload.a build/lab.elf build/lab.dis build/lab.attributes
 
 bootstrap:
@@ -37,7 +42,11 @@ build/platform.o: src/platform.c include/npu_platform.h include/npu_mailbox.h | 
 build/uart.o: src/uart.c include/npu_platform.h | build
 	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
 
-build/mailbox.o: src/mailbox.c include/npu_mailbox.h include/npu_platform.h | build
+build/.ct-bridge-guard-$(CT_BRIDGE_GUARD): | build
+	rm -f build/.ct-bridge-guard-0 build/.ct-bridge-guard-1 build/.ct-bridge-guard-2
+	touch $@
+
+build/mailbox.o: src/mailbox.c include/npu_mailbox.h include/npu_platform.h include/npu_ct_guard.h build/.ct-bridge-guard-$(CT_BRIDGE_GUARD) | build
 	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
 
 build/wifi_host_rx.o: src/wifi_host_rx.c | build
@@ -86,6 +95,10 @@ ram-payload: build/ram-npu_rv32.bin
 host-test: | build
 	$(HOST_CC) -DNPU_HOST_TEST -Iinclude -std=c11 -O2 -Wall -Wextra -Werror tests/stock_protocol_test.c src/mailbox.c src/wifi_host_rx.c src/tunnel.c src/uart.c -o build/stock_protocol_test
 	build/stock_protocol_test
+
+ct-guard-test: | build
+	$(HOST_CC) -DNPU_HOST_TEST -DNPU_CT_BRIDGE_GUARD=$(CT_BRIDGE_GUARD) -Iinclude -std=c11 -O2 -Wall -Wextra -Werror tests/ct_guard_test.c -o build/ct_guard_test
+	build/ct_guard_test
 
 clean:
 	rm -rf build

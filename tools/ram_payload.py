@@ -26,6 +26,18 @@ def main():
         stack = elf.get_section_by_name('.stack')
         loads = [segment for segment in elf.iter_segments()
                  if segment['p_type'] == 'PT_LOAD' and segment['p_filesz']]
+        profile = elf.get_section_by_name('.symtab').get_symbol_by_name('npu_ct_bridge_guard_profile')
+        guard_enabled = False
+        guard_profile = 0
+        if profile:
+            symbol = profile[0]
+            section = elf.get_section(symbol['st_shndx'])
+            offset = symbol['st_value'] - section['sh_addr']
+            value = int.from_bytes(section.data()[offset:offset + 4], 'little')
+            if value not in (0, 1, 2):
+                raise SystemExit('Unknown CT bridge guard profile')
+            guard_enabled = bool(value)
+            guard_profile = value
         if (elf.elfclass != 32 or not elf.little_endian or elf['e_machine'] != 'EM_RISCV' or
                 elf['e_entry'] != 0x84000000 or text['sh_addr'] != elf['e_entry'] or
                 text['sh_size'] > 0x18000 or text.data() != code.read_bytes() or len(loads) != 1 or
@@ -42,6 +54,8 @@ def main():
     manifest = {
         'purpose': 'isolated RAM validation only',
         'elf': describe(elf_path),
+        'ct_bridge_guard': guard_enabled,
+        'ct_bridge_guard_profile': guard_profile,
         'code': {**describe(code), 'npu_address': '0x84000000'},
         'data': {**describe(data), 'npu_address': '0x3e900000', 'host_address': '0x1e900000'},
     }
