@@ -115,7 +115,8 @@ class PadPair(FirmwarePair):
         expected_writes=[(source+i,1,0) for i in range(length,header+74)]
         assert self.writes[1]==expected_writes
         assert publication[:len(expected_writes)] == expected_writes
-        assert publication[len(expected_writes):] == [
+        bank_write = [(slot+20, 4, 0x7f8087ff if r.cpu.tdma_bank_profile == 1 else 0x7f4087ff)] if r.cpu.tdma_bank_profile else []
+        assert publication[len(expected_writes):] == bank_write + [
             (slot+16,4,0x80000000 | old_id<<14),
             (slot+8,4,0x80000000 | ((source+header+2)&0x3fffffff)),
             (slot+4,4,72),(csr+8,4,1)]

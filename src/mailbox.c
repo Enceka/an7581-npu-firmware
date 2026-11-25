@@ -10,6 +10,18 @@
 #define NPU_CT_BRIDGE_GUARD 0
 #endif
 const uint32_t npu_ct_bridge_guard_profile = NPU_CT_BRIDGE_GUARD;
+#ifndef NPU_CT_TDMA_BANK
+#define NPU_CT_TDMA_BANK 0
+#endif
+#if NPU_CT_TDMA_BANK < 0 || NPU_CT_TDMA_BANK > 2
+#error NPU_CT_TDMA_BANK must be 0, 1 or 2
+#endif
+#if NPU_CT_TDMA_BANK == 2 && NPU_CT_BRIDGE_GUARD != 2
+#error NPU_CT_TDMA_BANK=2 requires NPU_CT_BRIDGE_GUARD=2
+#endif
+#if NPU_CT_TDMA_BANK
+const uint32_t npu_ct_tdma_bank_profile = NPU_CT_TDMA_BANK;
+#endif
 #if NPU_CT_SHORT_PAD
 const uint32_t npu_ct_short_pad_profile = NPU_CT_SHORT_PAD;
 #endif
@@ -826,6 +838,19 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
 #if !NPU_CT_SHORT_PAD
     uint32_t offset = header_length + 2u;
     uint32_t length = packet->length - offset;
+#endif
+#if NPU_CT_TDMA_BANK
+    /* MSG1 FPORT[23:20]: PPE1=4, PPE2=8. Keep NBQ=1, meters and
+     * accounting identical to the original TDMA descriptor template.
+     * Rewrite every owned slot, including its next reuse, before publish. */
+    uint32_t message = 0x7f4087ffu;
+#if NPU_CT_TDMA_BANK == 1
+    message = 0x7f8087ffu;
+#else
+    if (length >= 6u && npu_ct_gateway_destination(packet->address + offset))
+        message = 0x7f8087ffu;
+#endif
+    npu_mmio_write32(slot + 20u, message);
 #endif
     npu_mmio_write32(slot + 16u, NPU_WIFI_PACKET_WINDOW | (buffer_id << 14u));
     npu_mmio_write32(slot + 8u, NPU_WIFI_PACKET_WINDOW | ((packet->address + offset) & NPU_WIFI_PACKET_MASK));

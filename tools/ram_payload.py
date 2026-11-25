@@ -47,6 +47,15 @@ def main():
             short_pad = int.from_bytes(section.data()[offset:offset + 4], 'little')
             if short_pad not in (0, 1) or short_pad and not guard_enabled:
                 raise SystemExit('Unknown or unguarded CT short padding profile')
+        bank_symbol = elf.get_section_by_name('.symtab').get_symbol_by_name('npu_ct_tdma_bank_profile')
+        bank_profile = 0
+        if bank_symbol:
+            symbol = bank_symbol[0]
+            section = elf.get_section(symbol['st_shndx'])
+            offset = symbol['st_value'] - section['sh_addr']
+            bank_profile = int.from_bytes(section.data()[offset:offset + 4], 'little')
+            if bank_profile not in (0, 1, 2) or bank_profile == 2 and guard_profile != 2:
+                raise SystemExit('Unknown or unguarded CT TDMA bank profile')
         if (elf.elfclass != 32 or not elf.little_endian or elf['e_machine'] != 'EM_RISCV' or
                 elf['e_entry'] != 0x84000000 or text['sh_addr'] != elf['e_entry'] or
                 text['sh_size'] > 0x18000 or text.data() != code.read_bytes() or len(loads) != 1 or
@@ -66,6 +75,7 @@ def main():
         'ct_bridge_guard': guard_enabled,
         'ct_bridge_guard_profile': guard_profile,
         'ct_short_pad': bool(short_pad),
+        'ct_tdma_bank_profile': bank_profile,
         'code': {**describe(code), 'npu_address': '0x84000000'},
         'data': {**describe(data), 'npu_address': '0x3e900000', 'host_address': '0x1e900000'},
     }

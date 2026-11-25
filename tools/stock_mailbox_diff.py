@@ -60,6 +60,21 @@ WIFI_SET_CASES = {
 }
 
 
+# The dedicated TDMA test checks FPORT choice, write order and failure paths.
+# In the stock comparison, normalize only the enabled rebuilt profile's MSG1
+# store at +20 of its actual TDMA ring. Every other side effect stays exact.
+def checked_bank_message(cpu, address, size, value):
+    profile = getattr(cpu, 'tdma_bank_profile', 0)
+    if not profile or size != 4:
+        return False
+    expected = (0x7f8087ff,) if profile == 1 else (0x7f4087ff, 0x7f8087ff)
+    if value not in expected:
+        return False
+    ring = int.from_bytes(cpu.mem_read(cpu.tdma_bank_pointer, 4), 'little')
+    return bool(ring and ring <= address < ring + TDMA_RINGS_BYTES and
+                (address - ring) % 32 == 20)
+
+
 class Trace:
     def __init__(self, stock, hart, slot_status, stuck_ack, ack_on):
         self.stock = stock
@@ -172,6 +187,10 @@ class FirmwarePair:
         rebuilt = Trace(False, hart, status, stuck_ack, ack_on)
         for address, data in self.segments:
             rebuilt.cpu.mem_write(address, data)
+        profile = self.symbols.get('npu_ct_tdma_bank_profile')
+        rebuilt.cpu.tdma_bank_profile = int.from_bytes(rebuilt.cpu.mem_read(profile, 4), 'little') if profile else 0
+        assert rebuilt.cpu.tdma_bank_profile in (0, 1, 2)
+        rebuilt.cpu.tdma_bank_pointer = self.symbols['wifi_rx_tdma_base']
         return stock, rebuilt
 
     def slot(self, hart, source, status, installed, stuck_ack=0, parameter=0x80000000):
@@ -263,7 +282,8 @@ class FirmwarePair:
         writes = ([], [])
 
         def record(cpu, access, address, size, value, log):
-            log.append((address, size, value))
+            if not checked_bank_message(cpu, address, size, value):
+                log.append((address, size, value))
 
         mask = 1 << 19
         for trace, log in zip((stock, rebuilt), writes):
@@ -344,7 +364,8 @@ class FirmwarePair:
                      (0x2c, 0xea00fde8), (0, 1), (4, 0), (0xc, 3))]
 
         def record(cpu, access, address, size, value, log):
-            log.append((address, size, value))
+            if not checked_bank_message(cpu, address, size, value):
+                log.append((address, size, value))
 
         def skip_banner(cpu, address, size, context):
             cpu.reg_write(UC_RISCV_REG_PC, cpu.reg_read(UC_RISCV_REG_RA))
@@ -964,7 +985,8 @@ class FirmwarePair:
                 writes = ([], [])
 
                 def record(cpu, access, address, size, value, log):
-                    log.append((address, size, value))
+                    if not checked_bank_message(cpu, address, size, value):
+                        log.append((address, size, value))
 
                 for trace, log in zip((stock, rebuilt), writes):
                     trace.cpu.mem_write(wcid_address, b'\xa5' * 1024)
@@ -1035,7 +1057,8 @@ class FirmwarePair:
         logs = ([], [])
 
         def record_write(cpu, access, address, size, value, log):
-            log.append((address, size, value))
+            if not checked_bank_message(cpu, address, size, value):
+                log.append((address, size, value))
 
         for trace, log in zip((stock, rebuilt), logs):
             trace.cpu.mem_write(descriptor, descriptor_seed)
@@ -1131,7 +1154,8 @@ class FirmwarePair:
         rebuilt.cpu.mem_write(rebuilt_work + 4, struct.pack('<II', work_index, work_index))
 
         def record_write(cpu, access, address, size, value, log):
-            log.append((address, size, value))
+            if not checked_bank_message(cpu, address, size, value):
+                log.append((address, size, value))
 
         logs = ([], [])
         for trace, log in zip((stock, rebuilt), logs):
@@ -1247,7 +1271,8 @@ class FirmwarePair:
         writes = ([], [])
 
         def record_write(cpu, access, address, size, value, log):
-            log.append((address, size, value))
+            if not checked_bank_message(cpu, address, size, value):
+                log.append((address, size, value))
 
         for trace, log in zip((stock, rebuilt), writes):
             trace.cpu.mem_map(TDMA & ~0xFFF, 0x3000)
@@ -1332,7 +1357,8 @@ class FirmwarePair:
         logs = ([], [])
 
         def record_write(cpu, access, address, size, value, log):
-            log.append((address, size, value))
+            if not checked_bank_message(cpu, address, size, value):
+                log.append((address, size, value))
 
         for trace, log in zip((stock, rebuilt), logs):
             trace.word(tdma_csr + 12, (index + distance) % 1024)
@@ -1499,7 +1525,8 @@ class FirmwarePair:
         logs = ([], [])
 
         def record_write(cpu, access, address, size, value, log):
-            log.append((address, size, value))
+            if not checked_bank_message(cpu, address, size, value):
+                log.append((address, size, value))
 
         for trace, log in zip((stock, rebuilt), logs):
             trace.cpu.mem_map(source & ~0xFFF, 0x1000)
@@ -1590,7 +1617,8 @@ class FirmwarePair:
 
         def record(cpu, access, address, size, value, log):
             nonlocal interrupt_after
-            log.append((address, size, value))
+            if not checked_bank_message(cpu, address, size, value):
+                log.append((address, size, value))
             if (interrupt_after and log is logs[1] and work <= address < work + 16 * (128 << selector)
                     and (address - work) % 16 == 10 and value == 3):
                 interrupt_after -= 1
@@ -1871,7 +1899,8 @@ class FirmwarePair:
         rebuilt.cpu.mem_write(rebuilt_work + 4, struct.pack('<II', work_index, work_index))
 
         def record_write(cpu, access, address, size, value, log):
-            log.append((address, size, value))
+            if not checked_bank_message(cpu, address, size, value):
+                log.append((address, size, value))
 
         logs = ([], [])
         runtime = mode == 'runtime'
@@ -2124,7 +2153,8 @@ class FirmwarePair:
             self.host_rx_dma_fixture(trace, trace_writes, payload)
 
             def record_write(cpu, access, address, size, value, log):
-                log.append((address, size, value))
+                if not checked_bank_message(cpu, address, size, value):
+                    log.append((address, size, value))
 
             trace.cpu.hook_add(UC_HOOK_MEM_WRITE, record_write, trace_writes, begin=ring,
                                end=ring + HOST_RX_RING_BYTES - 1)
