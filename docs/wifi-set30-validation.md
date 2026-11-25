@@ -25,3 +25,11 @@ CT243 主机驱动的正规发送路径是 `airoha_npu_wlan_msg_send()` → `__a
 | 初始化后，`0xffffffff` | `0x3` | `0x3` | `-EINVAL` | parameter 变为哨兵，配置与 `ready=1` 保持 |
 
 实际命令应答的硬件验收留给数据面尚未启用的 RAM 启动：由驱动所有者使用现有同步 API 及其 coherent DMA，分别记录 Linux 返回值、固件状态和独立读回的共享字段。该验收与 Wi-Fi 吞吐测试分开记录。
+
+## 启动前验证的隔离条件
+
+CT243 的 `airoha_npu_probe()` 先设置 32 位 DMA mask，再为各 core 分配 coherent 缓冲区、装载固件、启动 NPU。启动等待结束后，驱动才调用 `airoha_npu_connac2_init_pool()`，最后发布 `platform_set_drvdata()`。可在等待结束与注册包池之间用原驱动发送同步请求。此时 NPU 已经运行；从这里直接返回 probe 错误会触发设备托管资源清理，包括此前申请的 DMA 缓冲区和 IRQ。这样的错误返回不适合作为停驻方式。
+
+本轮核查的回切工具 `ct243_boot_host_rx.py` 用当前 Linux 的 SSH 和 WED 状态作启动前检查；进入候选镜像后还要求网络、Dropbear 和 PPE 就绪。数据面关闭的早期诊断镜像需要另一条回切路径。串口工具的 SysRq 重启依赖内核仍能接收串口中断，U-Boot 的 `reset` 则依赖已获得其命令提示符。此次可用路径尚未验证在两者均无响应时的带外复位，因此在上传候选 FIT 前停止。下次上板前，应先验证独立复位后能从 U-Boot 重新加载已知散列的基线 RAM FIT，并安排测试期间的 Wi-Fi 中断时段。
+
+停止后，从串口读回同一 boot ID `a13962be-754e-44c5-aa5c-498f37cd55b4`、内核 `6.18.60`、`/proc/mtd` 一行；启动日志含 `airoha-npu 1e900000.npu: verified rebuilt Connac2 RAM firmware`。Mac 的默认网关仍为 `192.168.6.1`，接口 `en4`。本次没有引导候选、发送 SET 30 或写 NAND，基线连续运行。
