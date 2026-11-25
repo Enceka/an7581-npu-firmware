@@ -448,6 +448,36 @@ class FirmwarePair:
             assert not records[1] and values(rebuilt, rebuilt_fields) == expected
         return len(parameters), 4
 
+    def wifi_pcie_state(self, synchronous):
+        stock, rebuilt = self.make(status=int(synchronous))
+        stock.cpu.mem_write(GLOBAL, self.stock_data)
+        assert struct.unpack_from('<I', self.stock_data, 0x108 + 13 * 4)[0] == CODE + 0xa31a
+        stock.word(STOCK_GP - 0x728, CODE + 0x2804)
+        rebuilt.call(self.symbols['npu_mailbox_init'])
+        flags = (GLOBAL + 0x3650, rebuilt.call(self.symbols['npu_wifi_state']) + 64)
+        expected = bytearray(b'\xa5\x5a')
+        for trace, address in zip((stock, rebuilt), flags):
+            trace.cpu.mem_write(address, bytes(expected))
+        selectors = (2, 1, 1, 15, 0, *range(16))
+        for index, selector in enumerate(selectors):
+            message = struct.pack('<II', 0xa5200010 | selector, 13)
+            if index % 2:
+                message = message.ljust(0x1250, b'\xce')
+            if selector < 2:
+                expected[selector] = 1
+            for trace, address, irq in zip((stock, rebuilt), flags,
+                                            (CODE + 0x2a3c, self.symbols['npu_mailbox_interrupt'])):
+                trace.cpu.mem_write(COMMAND, message)
+                trace.registers[trace.slot + 4] = len(message)
+                trace.registers[trace.slot + 12] = int(synchronous)
+                trace.outbound_reads = 0
+                trace.mmio.clear()
+                trace.call(irq, 8)
+                assert trace.cpu.mem_read(address, 2) == expected
+                assert trace.cpu.mem_read(COMMAND, len(message)) == message
+            assert stock.mmio == rebuilt.mmio
+        return len(selectors)
+
     def wifi_setter(self, header, function_id, payload, synchronous):
         stock, rebuilt = self.make(status=int(synchronous))
         stock.cpu.mem_write(GLOBAL, self.stock_data)
@@ -1754,6 +1784,7 @@ def main():
     counts['tunnel_slot'], tunnel_guards = tunnel_cases(pair, CODE, GLOBAL, COMMAND, SRAM)
     hwnat_results = [pair.wifi_hwnat_init(sync) for sync in (False, True)]
     counts['wifi_hwnat_init'] = sum(result[0] for result in hwnat_results)
+    counts['wifi_pcie_state'] = sum(pair.wifi_pcie_state(sync) for sync in (False, True))
     timer_cases = tuple(itertools.product((0, 7, 0x100, 0x107, 0x203, 0x307),
                                           (0, 0x20, 0x2000000, 0xFFEFFFFF)))
     for case in timer_cases:

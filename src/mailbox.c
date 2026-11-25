@@ -30,6 +30,7 @@
 #define NPU_WIFI_BA_FLUSH_ONE_ID 10u
 #define NPU_WIFI_BA_FLUSH_ALL_ID 11u
 #define NPU_WIFI_FORCE_TO_CPU_ID 12u
+#define NPU_WIFI_PCIE_STATE_ID 13u
 #define NPU_WIFI_PCIE_PORT_TYPE_ID 14u
 #define NPU_WIFI_BA_BAR_ID 16u
 #define NPU_WIFI_FAST_FLAG_ID 17u
@@ -2073,6 +2074,12 @@ static uint32_t wifi_config_handler(uint32_t function_id, uint32_t command_addre
             return 0u;
         wifi_state.force_to_cpu = npu_mmio_read8(command_address + 8u);
         return 1u;
+    case NPU_WIFI_PCIE_STATE_ID: {
+        uint32_t selector = npu_mmio_read32(command_address) & 0xfu;
+        if (selector < 2u)
+            wifi_state.pcie_state[selector] = 1u;
+        return 1u;
+    }
     case NPU_WIFI_PCIE_PORT_TYPE_ID:
         if (length < 9u)
             return 0u;
@@ -2171,6 +2178,7 @@ void npu_mailbox_init(void)
     npu_mbox_register(1u, NPU_WIFI_BA_FLUSH_ONE_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_BA_FLUSH_ALL_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_FORCE_TO_CPU_ID, wifi_config_handler);
+    npu_mbox_register(1u, NPU_WIFI_PCIE_STATE_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_PCIE_PORT_TYPE_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_BA_BAR_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_FAST_FLAG_ID, wifi_config_handler);

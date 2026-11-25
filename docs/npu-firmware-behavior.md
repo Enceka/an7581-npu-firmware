@@ -146,6 +146,8 @@ Host 发送的状态 bit 5 选择缓冲登记分支。原厂 `0x2b36` 把完整 
 
 原厂 `SET 1` 在填环前设置地址，包池耗尽时保留已写的描述符并回 `1`，后续 `GET 4` 仍可读到非零地址。重建版先检查剩余容量和 ID 范围，成功填完整环后才对 `GET 4` 发布地址；拒绝 `0`、超过 `768`、非双环 selector 和改尺寸重建。原厂 `SET 0` 直接使用请求地址，重建版仅接收 DT 的两个 PCIe memory window 内对齐、完整的 16 字节环寄存器块。
 
+`SET 13`（`WLAN_FUNC_SET_WAIT_PCIE_STATE`）的表项 `+0x13c` 指向 `0xa31a`。它只看请求首字低四位：`0x9446` 对 selector 0 或 1 向 `0x3e903650 + selector` 写一个字节 `1`。selector 2–15 跳过写入，外层同样返回 1。命令只有 8 字节头便可使用；它不读取 `+8` 载荷，也不写 PCIe CSR。重建版在 `pcie_state[2]` 保留标志。42 组原厂 RV32 对照覆盖同步、异步、重复置位及所有 selector；该命令的单独实机调用待验收。
+
 Connac2 Wi-Fi 槽 0 的 `SET 30`（`WLAN_FUNC_SET_WAIT_HWNAT_INIT`）由 `npu_data.bin +0x180` 指向 RV32 `0xa506`。原厂先把请求 `+36` 的 `u32` 保存到 `0x3e900b40`（冷启动值 `0xffffffff`）。若值为 `0xffffffff`，返回 0，保留已有配置和就绪标志。否则把 `+8..+31` 的六个字依次写入 `0x3e9026d0`，最后置 `0x3e9037dc = 1` 并返回 1；`+32` 的字不参与复制。所有无线 selector 共用该状态。重建版将参数放在自己的 `npu_wifi_message_state.hwnat` 中，短于 40 字节的请求不改状态。
 
 此项实现 Wi-Fi 与 HWNAT 的配置交接。CT243 Linux 驱动的 `airoha_npu_ppe_init()` 则向独立的 `NPU_FUNC_PPE` 槽发送 `PPE_FUNC_SET_WAIT_HWNAT_INIT`（编号 1）。两者分开验证，本次离线验收范围为 Wi-Fi 槽应答、状态写入顺序及重复初始化。

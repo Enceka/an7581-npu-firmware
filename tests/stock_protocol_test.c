@@ -238,6 +238,12 @@ static void test_wifi_configuration_messages(void)
     assert(wifi_configuration_request(0x10u, 14u, 0x11223303u, 9u) == 7u);
     assert(wifi_configuration_request(0x10u, 14u, 0u, 8u) == 3u);
     assert(npu_wifi_state()->pcie_port_type == 3u);
+    assert(wifi_configuration_request(0x11u, 13u, 0u, 7u) == 3u);
+    assert(npu_wifi_state()->pcie_state[1] == 0u);
+    assert(wifi_configuration_request(0x11u, 13u, 0u, 8u) == 7u);
+    assert(npu_wifi_state()->pcie_state[1] == 1u);
+    assert(wifi_configuration_request(0x1fu, 13u, 0xffu, 12u) == 7u);
+    assert(npu_wifi_state()->pcie_state[0] == 0u);
 
     assert(wifi_configuration_request(0x10u, 0u, WIFI_SECONDARY_CSR, 12u) == 7u);
     assert(write_count == 3u);

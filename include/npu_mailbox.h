@@ -27,6 +27,7 @@ struct npu_wifi_message_state {
         uint32_t words[6];
         uint32_t ready;
     } hwnat;
+    uint8_t pcie_state[2];
 };
 
 struct npu_mailbox_snapshot {
