@@ -329,6 +329,38 @@ class FirmwarePair:
         assert completions == [(4, claim)] and stock.mmio == rebuilt.mmio
         assert rebuilt.mmio[-1] == ('write', rebuilt.slot + 12, 3)
 
+    def uart_boot_sequence(self):
+        stock, rebuilt = self.make()
+        logs = ([], [])
+        expected = [(TIMER + offset, 4, value) for offset, value in
+                    ((8, 15), (0x10, 0), (0x24, 0), (4, 1), (0xc, 0x80),
+                     (0x2c, 0xea00fde8), (0, 1), (4, 0), (0xc, 3))]
+
+        def record(cpu, access, address, size, value, log):
+            log.append((address, size, value))
+
+        def skip_banner(cpu, address, size, context):
+            cpu.reg_write(UC_RISCV_REG_PC, cpu.reg_read(UC_RISCV_REG_RA))
+
+        stock.cpu.hook_add(UC_HOOK_CODE, skip_banner, begin=CODE + 0x3272, end=CODE + 0x3272)
+        for trace, log in zip((stock, rebuilt), logs):
+            trace.cpu.mem_map(TIMER, 0x1000)
+            trace.cpu.mem_write(TIMER, b'\xa5' * 0x1000)
+            trace.cpu.hook_add(UC_HOOK_MEM_WRITE, record, log, begin=TIMER, end=TIMER + 0xfff)
+        stock.call(CODE + 0x353e)
+        rebuilt.call(self.symbols['npu_uart_init'])
+        assert logs[0] == logs[1] == expected
+        assert stock.cpu.mem_read(TIMER, 0x30) == rebuilt.cpu.mem_read(TIMER, 0x30)
+        assert rebuilt.cpu.mem_read(TIMER + 0x100, 8) == b'\xa5' * 8
+        preserved_uart = rebuilt.cpu.mem_read(TIMER, 0x30)
+        rebuilt.cpu.mem_map(CLOCK & ~0xfff, 0x1000)
+        rebuilt.word(CLOCK, 7)
+        logs[1].clear()
+        rebuilt.call(self.symbols['npu_timer_init'])
+        assert rebuilt.cpu.mem_read(TIMER, 0x30) == preserved_uart
+        assert logs[1] == [(TIMER + 0x104, 4, 250000), (TIMER + 0x100, 4, 0xa5a5a5a5)]
+        return 1
+
     def boot_smoke(self, revision, strap, configuration, tdma):
         _, trace = self.make()
         trace.registers[0x194] = configuration
@@ -389,6 +421,7 @@ class FirmwarePair:
         assert trace.registers[0x194] == configuration and trace.registers[0x140] == 0xFFFFFFFF
         assert trace.cpu.mem_read(released, 4) == struct.pack('<I', 1)
         assert trace.cpu.mem_read(TIMER + 0x104, 4) == struct.pack('<I', 250000)
+        assert trace.cpu.mem_read(TIMER + 0x2c, 4) == struct.pack('<I', 0xea00fde8)
         assert trace.cpu.mem_read(TDMA + 0x204, 4) == struct.pack('<I', 0x71 if tdma else 0)
 
     def wifi_hwnat_init(self, synchronous):
@@ -1987,6 +2020,7 @@ def main():
     counts['plic_timer_irq'] = len(timer_cases)
     pair.last_hart_mailbox()
     counts['hart7_mailbox_irq'] = 1
+    counts['uart_boot_sequence'] = pair.uart_boot_sequence()
     for hart, command, synchronous in itertools.product(range(8), range(8), (0, 1)):
         pair.registered_buffer(hart, command, synchronous)
     counts['registered_buffer'] = 8 * 8 * 2

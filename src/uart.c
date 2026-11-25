@@ -15,7 +15,7 @@ void npu_uart_init(void)
     npu_mmio_write32(NPU_UART_BASE + 0x24u, 0u);
     npu_mmio_write32(NPU_UART_CONTROL, 1u);
     npu_mmio_write32(NPU_UART_LINE_CONTROL, 0x80u);
-    npu_mmio_write32(NPU_UART_DIVISOR, 0xea010218u);
+    npu_mmio_write32(NPU_UART_DIVISOR, 0xea00fde8u);
     npu_mmio_write32(NPU_UART_DATA, 1u);
     npu_mmio_write32(NPU_UART_CONTROL, 0u);
     npu_mmio_write32(NPU_UART_LINE_CONTROL, 3u);
