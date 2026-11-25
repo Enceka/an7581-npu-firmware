@@ -478,6 +478,44 @@ class FirmwarePair:
             assert stock.mmio == rebuilt.mmio
         return len(selectors)
 
+    def wifi_last_rate_and_init(self, synchronous):
+        stock, rebuilt = self.make(status=int(synchronous))
+        stock.cpu.mem_write(GLOBAL, self.stock_data)
+        stock.word(STOCK_GP - 0x728, CODE + 0x2804)
+        assert struct.unpack_from('<I', self.stock_data, 0xdc + 4)[0] == CODE + 0x9fa4
+        assert struct.unpack_from('<I', self.stock_data, 0x108 + 8)[0] == CODE + 0x9fa0
+        rebuilt.call(self.symbols['npu_mailbox_init'])
+        cases = guards = 0
+        address = COMMAND + 4
+        for header, function_id, minimum in ((0x30, 1, 16), (0x10, 2, 8)):
+            for selector, length in itertools.product(range(16), (minimum, 0x1250)):
+                body = struct.pack('<II', 0xdeadbe00 | header | selector, function_id)
+                body += bytes([0xa0 | selector]) * (length - len(body))
+                original = b'HEAD' + body + b'TAIL'
+                expected = bytearray(original)
+                if header == 0x30:
+                    struct.pack_into('<II', expected, 12, 0xde, 0xd05)
+                for trace, irq in ((stock, CODE + 0x2a3c), (rebuilt, self.symbols['npu_mailbox_interrupt'])):
+                    trace.cpu.mem_write(COMMAND, original)
+                    trace.registers[trace.slot] = address
+                    trace.registers[trace.slot + 4] = length
+                    trace.registers[trace.slot + 12] = int(synchronous)
+                    trace.outbound_reads = 0
+                    trace.mmio.clear()
+                    trace.call(irq, 8)
+                    assert trace.cpu.mem_read(COMMAND, len(original)) == expected
+                assert stock.mmio == rebuilt.mmio
+                cases += 1
+            if not synchronous:
+                continue
+            original = b'HEAD' + struct.pack('<II', header, function_id) + b'unchanged outputs'
+            for length in range(minimum):
+                rebuilt.cpu.mem_write(COMMAND, original)
+                assert rebuilt.call(self.symbols['npu_mbox_dispatch_shared'], address, length, 0) == 0
+                assert rebuilt.cpu.mem_read(COMMAND, len(original)) == original
+                guards += 1
+        return cases, guards
+
     def wifi_setter(self, header, function_id, payload, synchronous):
         stock, rebuilt = self.make(status=int(synchronous))
         stock.cpu.mem_write(GLOBAL, self.stock_data)
@@ -1893,6 +1931,8 @@ def main():
     hwnat_results = [pair.wifi_hwnat_init(sync) for sync in (False, True)]
     counts['wifi_hwnat_init'] = sum(result[0] for result in hwnat_results)
     counts['wifi_pcie_state'] = sum(pair.wifi_pcie_state(sync) for sync in (False, True))
+    fixed_results = [pair.wifi_last_rate_and_init(sync) for sync in (False, True)]
+    counts['wifi_last_rate_and_init'] = sum(result[0] for result in fixed_results)
     timer_cases = tuple(itertools.product((0, 7, 0x100, 0x107, 0x203, 0x307),
                                           (0, 0x20, 0x2000000, 0xFFEFFFFF)))
     for case in timer_cases:
@@ -2104,6 +2144,7 @@ def main():
               'rebuild_only_cases': {'tunnel_slot_guards': tunnel_guards,
                                      'wifi_rx_error_retry_length_and_no_wrap': 4,
                                      'wifi_hwnat_truncation': sum(result[1] for result in hwnat_results),
+                                     'wifi_last_rate_and_init_truncation': sum(result[1] for result in fixed_results),
                                      'wifi_rx_pool_exhaustion_and_lock': len(ring_safety_cases),
                                      'wifi_rx_single_guard_and_retry': 8,
                                      'wifi_rx_direct_dma_stall_and_release_retry': 16,
