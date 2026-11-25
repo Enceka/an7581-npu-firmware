@@ -22,8 +22,29 @@
 
 原厂 `hw_nat.ko`（SHA-256 `f8ab9e61d80ce1ace05fc367742be9640c692aa65d8ce20210a9e886769d0d24`）的 `crsnArr` 是 32 个指针。由 ELF relocation 按数组下标读取，`[0x0d]` 是 `FOE Un-hit`，`[0x0e]` 是 `FOE Hit unbind`，`[0x0f]` 是 `FOE Hit unbind & rate reach`，`[0x16]` 是 `FOE Hit bind & force to CPU`，`[0x1e]` 是 `Packet not go through PPE`（字符串文件偏移 `0x6cb78`）。
 
-下一步查 LAN1/GDM4 在 PPE 查表前的分流：比较同一方向短 ACK 与长数据帧的 FE 匹配条件、帧长和 DS/ECN。一次只改一个条件，保留控制报文例外与拥塞标记；按回程 `0x1e/hash=0` 比例、conntrack 软件 ACK、吞吐、重传以及同窗的路由器 CPU 验收。这里记录的是旁路发生的位置；具体匹配规则仍待定位。
+### CT243 的有线入方向短包规则
+
+CT243 的 Linux 补丁 `943-net-airoha-bypass-short-ipv4-before-ct-wlan-offload.patch` 解释了这个例外的来源：为保护低于 72 字节（以太网帧、不含 FCS）的无线硬件发送路径，先在有线入口拦下短 IPv4 包。`cef6e2d` RAM 镜像对应内核的 `airoha_ct_ifc.h`（SHA-256 `f715ae2d0e84d3c7b1a527f5f89fc50e0ce51f94392656188eb96d32a2dfde71`）中，IFC 规则 63 读 IPv4 头偏移 2 的总长度，匹配 **20 至 57 字节（含）**，动作是启用、停止继续匹配、强制送 CPU RX ring 1。有线端口范围为 GDM4，实机读到 `fe_ifc_port_en=0x01000000`。它按长度匹配，既不读取 TCP ACK 标志，也不以 ECN 为条件。
+
+另一次 TCP 流在 LAN1 抓到的 96 个稳态 ACK 全部为 IPv4 总长 52 字节，落在这个区间。结合前述 RX 描述符和双向 BND，可解释上行数据已经卸载、回程 ACK 仍消耗以太网 NAPI 和无线发送线程的现象。这里定位的是 CT243 Linux 驱动部署的保护规则；原厂 NPU 与重建 NPU 可以搭配同一主机驱动。
+
+### 同一五元组的 57/58 字节对照
+
+同一块板、未插桩 `cef6e2d` RAM 启动，串口复核 WED `state=3 irq_ready=1 error=0`，无 MTD 分区。保持 `en4` 默认上网，只用 Mac `en6:55869` 向 `en0:55868` 发送 IPv4 UDP（地址同前），反向固定 100 包/秒。正向每段 8 秒、500 包/秒，依次改变载荷长度。接收端逐包核对源、序号、`IP_PKTINFO` 接口为 `en0` 及 `IP_RECVTOS=0`；路由器用同一五元组和载荷阶段号统计 Linux 包套接字所见的 LAN1 入方向、无线出方向。采样套接字共收到 24000 条记录，丢失 0 条。
+
+| IPv4 总长 | UDP 载荷 | Mac 发出（socket） | Linux LAN1 入 | Linux 无线出 | Mac Wi-Fi 收到 |
+|---:|---:|---:|---:|---:|---:|
+| 1228 | 1200 | 4000 | 4000 | 4000 | 4000 |
+| 57 | 29 | 4000 | 0 | 0 | 0 |
+| 58 | 30 | 4000 | 4000 | 4000 | 4000 |
+| 1228 | 1200 | 4000 | 4000 | 4000 | 4000 |
+
+该 UDP 流显示 `[OFFLOAD]`，未出现匹配的 PPE BND；WED `wdma_processed_mib1` 保持 `0x00317888`。57 字节阶段正向软件 conntrack 在两个采样点保持 4000 包；58 字节阶段增加 2000 包 / 116000 字节。UDP 的交付拐点与驱动规则上界一致；57 字节 UDP 的消失发生在 Mac 有线 socket 和 Linux 的 `lan1` 包观测点之间。TCP 的 52 字节 ACK 则已在 Linux 收到。区分这两类包需要观察 GDM4 物理入口及对应 QDMA RX 队列，不能用丢包时的低 CPU 验收卸载。
+
+下一步先比较 57/58 字节 UDP 在有线入口、QDMA 及接收驱动早期的计数；ACK 修复需让已绑定短帧在无线出口完整交付，再收窄这条保护。验收时保留默认 ECN，在吞吐、交付和重传达标的同时，检查稳定期 `0x1e` ACK 每秒数量以及路由器相对同启动空闲的 CPU 增量。
 
 ## 原始记录
 
 工作区 `build/ack-reason-lab/trial-{0,1,2}` 保存了端点 JSON、接口增量、路由以及 `before/active-2/active-8/active-15/after` 快照。诊断 FIT SHA-256 为 `e99b07612f088f2b593cf6c89bb7c382f0ddb1419ab39e0f1e8b0535c84d4dca`，从 RAM 引导，NAND 禁用。启动工具的末尾符号检查退出后，又用串口取得的固定 SSH 公钥逐项复核板型、空 MTD、重建载荷加载信息、WED `state=3 irq_ready=1 error=0` 和诊断入口；三次测试期间均为同一 boot ID `2b6426cd-9ba7-4320-82c2-918d5acccc10`。此次仅提交诊断结果，未改量产固件。
+
+UDP 边界对照：工作区 `build/ack-length-lab/1795575430682398000/` 保存发送、逐阶段接收、接口字节和设备快照；`build/ack-length-lab/router-55868.log` 保存同窗、零采样丢包的 Linux 接口计数。TCP 负载及空闲 CPU 用[未插桩的独立测速窗口](stock-baseline-status.md#第八核-mailbox-与同启动转发基线)比较。
