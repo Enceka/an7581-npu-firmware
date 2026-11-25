@@ -259,6 +259,8 @@ static void test_wifi_configuration_messages(void)
 
 static void test_debug_counter_allocation(void)
 {
+    assert(wifi_configuration_request(0x31u, 5u, 0xaabbccddu, 11u) == 3u);
+    assert(shared_command[2] == 0xaabbccddu);
     assert(wifi_configuration_request(0x30u, 3u, 0xaabbccddu, 11u) == 3u);
     assert(shared_command[2] == 0xaabbccddu);
     assert(wifi_configuration_request(0x30u, 3u, 0u, 12u) == 7u);

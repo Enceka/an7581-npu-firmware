@@ -396,7 +396,7 @@ class FirmwarePair:
                 expected_ring = initial_ring[:8] + struct.pack('<I', 767) + initial_ring[12:]
                 assert trace.cpu.mem_read(payload, len(expected_ring)) == expected_ring
 
-    def wifi_counters(self, selectors, synchronous, used=0, records=(), cold=False):
+    def wifi_counters(self, selectors, synchronous, used=0, records=(), cold=False, function_id=3):
         stock, rebuilt = self.make(status=int(synchronous))
         stock.cpu.mem_write(GLOBAL, self.stock_data)
         stock.word(STOCK_GP - 0x728, CODE + 0x2804)
@@ -429,7 +429,7 @@ class FirmwarePair:
             rebuilt.call(self.symbols['npu_wifi_memory_init'])
             assert not rebuilt.mmio
         for selector in selectors:
-            message = struct.pack('<4I', 0x30 | selector, 3, 0xDEADBEEF, 0xCAFE1234)
+            message = struct.pack('<4I', 0x30 | selector, function_id, 0xDEADBEEF, 0xCAFE1234)
             for trace in (stock, rebuilt):
                 trace.cpu.mem_write(COMMAND, message)
                 trace.registers[trace.slot + 4] = len(message)
@@ -1646,6 +1646,11 @@ def main():
         selectors = (0, 1, 2, 15, 1, 0)
         pair.wifi_counters(selectors, synchronous, cold=True)
         counts['wifi_counter'] += len(selectors)
+        for used in (0, 0x1234, SRAM_SIZE - 1024, SRAM_SIZE - 16):
+            for first in (0, 1):
+                selectors = (first, 1 - first, 2, 15, first)
+                pair.wifi_counters(selectors, synchronous, used=used, function_id=5)
+                counts['wifi_counter'] += len(selectors)
         for port, order, ring_counts in itertools.product(range(4), ((1, 0), (0, 1)), ((768, 768), (1, 19))):
             pair.wifi_rx_rings(port, order, ring_counts, synchronous)
             counts['wifi_rx_rings'] += 1

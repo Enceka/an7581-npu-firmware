@@ -39,6 +39,7 @@
 #define NPU_WIFI_RX_CPU_INDEX_OFFSET 8u
 #define NPU_WIFI_RX_CPU_INDEX_INITIAL 767u
 #define NPU_WIFI_DBG_COUNTER_ID 3u
+#define NPU_WIFI_WCID_DBG_COUNTER_ID 5u
 #define NPU_WIFI_FAST_FLAG 0x3e9037c9u
 #define NPU_WIFI_STATS_ENABLE 4u
 #define NPU_WIFI_STATS_POLL 4u
@@ -1820,16 +1821,19 @@ static uint32_t wifi_rxdesc_base_handler(uint32_t function_id, uint32_t command_
 static uint32_t wifi_debug_counter_handler(uint32_t function_id, uint32_t command_address,
                                            uint32_t length, uint32_t *result)
 {
-    (void)function_id;
     (void)result;
     if (length < 12u)
         return 0u;
     uint32_t selector = npu_mmio_read32(command_address) & 0xfu;
-    uint16_t id = selector == 0u ? 10u : selector == 1u ? 9u : 11u;
-    uint32_t size = selector < 2u ? 1000u : 120u;
-    uint32_t address = npu_sram_alloc(id, size);
-    if (address != 0u)
-        wifi_stats_base[selector < 2u ? selector : 2u] = address;
+    uint32_t address;
+    if (function_id == NPU_WIFI_WCID_DBG_COUNTER_ID) {
+        address = npu_sram_alloc(selector == 1u ? 19u : 20u, NPU_WIFI_RX_SCRATCH_SIZE);
+    } else {
+        uint16_t id = selector == 0u ? 10u : selector == 1u ? 9u : 11u;
+        address = npu_sram_alloc(id, selector < 2u ? 1000u : 120u);
+        if (address != 0u)
+            wifi_stats_base[selector < 2u ? selector : 2u] = address;
+    }
     npu_mmio_write32(command_address + 8u, address & NPU_SRAM_HOST_MASK);
     return 1u;
 }
@@ -2128,6 +2132,7 @@ void npu_mailbox_init(void)
     npu_mbox_register(1u, NPU_WIFI_BAND0_ON_CPU_ID, wifi_config_handler);
     npu_mbox_register(1u, NPU_WIFI_RATE_LIMIT_ID, wifi_config_handler);
     npu_mbox_register(3u, NPU_WIFI_DBG_COUNTER_ID, wifi_debug_counter_handler);
+    npu_mbox_register(3u, NPU_WIFI_WCID_DBG_COUNTER_ID, wifi_debug_counter_handler);
     npu_mbox_register(3u, NPU_WIFI_RXDESC_BASE_ID, wifi_rxdesc_base_handler);
 }
 
