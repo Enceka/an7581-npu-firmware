@@ -221,6 +221,14 @@ PonWrt `71eac7e`（补丁 950）把每核 coherent mailbox 从 256 扩至 8192 �
 
 恢复后的启动为 `0f65a5aa-f0e3-4161-bf09-0530de474377`，上行复测 487 Mbps、36 次重传、CPU 6.69%。这轮源码候选没有稳定的吞吐收益，继续保留原统计源码。恢复后 16 次 GET1、2 次 GET2 全部通过；WED 为 `state=3 error=0`，诊断模块及临时规则已清理，MTD 为空、默认网络为 en4。恢复验收记录在 `build/private-ram-trials/ct-mailbox950-npu-115cc65/restored-final-acceptance.json`。
 
+### 统计访存与计算的同布局拆分
+
+同布局诊断将统计 helper 的低/高字读替换为同宽度常量、写替换为 nop，并去掉 last-type 字节写，共改变 12 个代码字节；普通无进位路径仍执行 572 条指令、PC 序列相同，统计区从 4 读/5 写降至零。所有 counted 位和非统计副作用保留，256 路由、16 短包和20个 BA 场景的402次成对调用比较通过。报告位于 `build/npu-rx-statistics-memoryless-bb7f170/verification.json`，诊断载荷SHA-256 `1ac157f008cc36e27996e35f41fe9fef06d0091e01f0da402554f09ab4a5000f`。
+
+同一 Mac 默认 TCP 20 秒：原统计版619 Mbps/56重传/CPU6.04%；只去统计访存版544 Mbps/39重传/CPU5.98%，新连接706 Mbps/26重传/CPU5.72%。完整跳过统计块此前为1121–1292 Mbps。只去掉数据访存没有达到完整旁路的吞吐，下一轮需量测统计计算、helper调用与指令读取的实际周期。原厂固件已使用CSR `mcycle`（0xb00），有界周期采样设计在 `build/npu-rx-statistics-memoryless-bb7f170/mcycle-probe-design.md`；诊断版冻结GET2计数，实验后恢复正式源码载荷。
+
+WA查询配对实验后，设备恢复IFC57和正式bb7f170载荷，最新启动 `3f4b4b8d-00ae-4154-991a-e780826c36a7`；16次GET1、2次GET2均通过，回复长度4680，临时验收模块卸载。WED为state3/error0，bridge仅保留原flow-add规则，诊断查询模块已移除，MTD为空，默认网络en4。汇总为 `build/wa0-query-capture/board-comparison.json`；本轮未写NAND。
+
 ## 下一批验收
 
 1. 继续收窄 [短包 CPU 旁路](ack-ppe-reason.md) 的根因。57/58 字节入口分流已有可逆对照；首71已抓到完整 WA0 消息先归还 12 个 token0，真实 TXP 此时仍为非零 token，随后重放两个正常尾包。下一步定位 radio/WED 的 TXFREE 生产入口及前两条 TX 的尾部状态，再以完整交付、重传、稳定期 ACK 入 Linux 数及相对空闲 CPU 验收。

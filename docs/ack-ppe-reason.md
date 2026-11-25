@@ -240,6 +240,43 @@ IFC56 候选 FIT 为 `b6558ebdbf690bc01efc096e57fee8c04d411d990e37a681fd1ca116a2
 
 本轮已结束 IFC56 首帧试验；主代理恢复 IFC57 正式组合并执行性能回归。诊断捕获源码与镜像保留在独立工作树和 build 目录。
 
+### 非零 payload 与尾包首次完成对照
+
+继续使用相同 WA0 诊断镜像对，在 UDP body 填充 `0x01`，并把 arm 提前到预热最后两个 72 字节包之前。先发送 2998 包建立 BND，再 arm、发送 seq2998/2999、暂停采样，最后只发送 seq3000。IFC57 的最后单包仍为 72 字节；IFC56 的最后单包为 71 字节。此轮固定长度之外的格式，完整记录两个尾包第一次和后续的完成消息。
+
+IFC57 启动 `a6862e99-0a1a-411e-aa5d-eda711b33c67`、端口55980校准中，尾包 token1922/1923 和单包 token1924 各完成一次，单包四项硬件计数均 +1，全部 3001 个唯一序号交付一次。原始目录 `build/wa0-capture/board-ifc57-marked-tail72/`。
+
+IFC56 启动 `8e955977-dd31-44c3-8a8e-aeac54f8cf9e`、端口55982得到如下同窗完成序列（设备单调时间）：
+
+| 时间（秒） | TXFREE token | 事件 |
+| --- | --- | --- |
+| 63.924740101 | 1922 | 预热 seq2998 首次完成 |
+| 64.095220176 | 1923 | 预热 seq2999 首次完成 |
+| 64.463715959 | 12 个 0 | 首71触发的异常回收 |
+| 64.504553880 | 1924、8192、1923、1922 | 首71完成，以及两个已完成尾包再次完成 |
+
+非零填充后，异常消息仍是原来的 32 字节 `20 00 0c c0` 加28个零字节；假 token 没有随 UDP body 变成 `0x0101`。实际短帧 TXP 为 token1924、length71，48条快照全部稳定。零 token 消息与后续实际完成相隔 40.837921 ms。首71交付一次，两个尾包各重放一次；首71窗口发放/处理 +1，free-token/BM-return +15。
+
+提前捕获还直接记录了 token1922/1923 的首次完成，因此两条尾包的重复完成和重复交付均可在同一窗口对应。原始目录 `build/wa0-capture/board-ifc56-marked-tail71/`，配对摘要 `build/wa0-capture/marked-tail-comparison.json`；每目录保存证据 SHA-256 清单。两个实验的临时规则都已精确恢复。下一步使用 WA 固件自身的 CTXD/TXFREE 只读查询观察无线侧内部计数。
+
+
+### WA 固件输入/输出计数查询
+
+诊断提交 `93aa208` 在 WA0 抓取旁增加固定的 WA QUERY `0x18`（CTXD）、`0x19`（TXFREE）接口。命令来自实际 `mt7916_wa.bin` 内置帮助，固件 SHA-256 `abeeb31611d3faed6178357988fc54858ddf7f7a5eb742d41fb55e9bb6da3fdc`、构建时间 `20240823172837`。专用 log-on/off 只切换日志路由，查询其余两个参数为零。实现已通过24项实际C的ASan/UBSan检查和AArch64模块编译；保留独立诊断分支，未合入正式PonWrt。
+
+查询镜像对分别为 IFC57 FIT `213f27e373344c9722a2338fcc60da69a63f3accaf449361a4dbe5ad429ec187`、IFC56 FIT `0219b0f84802d8f73b2635eb25e24bbb96ce7ba569e33492b4bef08b47f0e096`，原始Image严格只差偏移9540572的57→56，正式NPU载荷为bb7f170。每次先作两轮空闲查询，再用2998个72字节包预热；查询后arm、发两个72尾包、最后发一个受测包。查询放在WA0抓取窗口外，结束后log-off并精确恢复临时规则。
+
+| 配对测试 | LMAC输入事件增量 | WA发往host事件增量 | WA出队事件增量 | 首单包发放/回收 | 零token |
+|---|---:|---:|---:|---:|---:|
+| IFC57 / 72字节 | 13 | 13 | 13 | 1 / 1 | 0 |
+| IFC56 / 71字节 | 24 | 25 | 25 | 1 / 13 | 12 |
+
+计数来自实际固件输出的 `txf_evt_cnt_from_lmac[]`、`txf_evt_cnt_to_host[]` 和 `txf_evt_deq_cnt[]` 各直方图项之和；所有range参数保持。空闲连续查询计数递增，未观察到查询清零，`host_ctxd_rx_cnt[0..3]`均为零。72字节窗口from_lmac[0]/[1]增量12/1；71字节窗口为23/1，其它输入桶未增加，host与出队多出一条事件。此处是含正常后台完成的查询边界窗口，下一抓点是同一事件在WA输入、组装和输出路径中的状态。
+
+IFC57启动 `6464f2af-de37-48a9-ab7a-8395b39ec1de`、端口55986，3001个序号各交付一次。IFC56启动 `f94c6b4d-702d-4873-975b-c56ec16bcbb8`、端口55988，真实71字节TXP使用token1911，WA0再次出现12个零token；本次首短帧和两个尾包均只交付一次，正常token各完成一次。零token回收在没有尾包重放的本次窗口仍出现，后续可独立跟踪这条虚假完成消息。
+
+原始目录 `build/wa0-query-capture/board-ifc57-query72/`、`board-ifc56-query71/` 含完整WA日志、冻结WA0二进制、48条TX快照、交付序号与证据SHA清单；配对摘要为 `build/wa0-query-capture/board-comparison.json`。两轮均 `log_state=0 query_sent=8 last_error=0` 完成清理。查询版实验后恢复完整统计的IFC57正式RAM镜像。
+
 ## 原始记录
 
 工作区 `build/ack-reason-lab/trial-{0,1,2}` 保存了端点 JSON、接口增量、路由以及 `before/active-2/active-8/active-15/after` 快照。诊断 FIT SHA-256 为 `e99b07612f088f2b593cf6c89bb7c382f0ddb1419ab39e0f1e8b0535c84d4dca`，从 RAM 引导，NAND 禁用。启动工具的末尾符号检查退出后，又用串口取得的固定 SSH 公钥逐项复核板型、空 MTD、重建载荷加载信息、WED `state=3 irq_ready=1 error=0` 和诊断入口；三次测试期间均为同一 boot ID `2b6426cd-9ba7-4320-82c2-918d5acccc10`。此次仅提交诊断结果，未改量产固件。
