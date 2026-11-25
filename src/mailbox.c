@@ -45,6 +45,12 @@
 #define NPU_WIFI_STATS_POLL 4u
 #define NPU_WIFI_STATS_RX_DONE 8u
 #define NPU_WIFI_STATS_NO_BUFFER 16u
+#define NPU_WIFI_STATS_MERGE_NO_ID 0u
+#define NPU_WIFI_STATS_CHAIN 116u
+#define NPU_WIFI_STATS_FRAGMENT_CHAIN 120u
+#define NPU_WIFI_STATS_FRAGMENT_BUSY 124u
+#define NPU_WIFI_STATS_MERGE_CHAIN 128u
+#define NPU_WIFI_STATS_FRAGMENT_NO_ID 132u
 #define NPU_WIFI_STATS_HOST 48u
 #define NPU_WIFI_STATS_BA_IN_ORDER 52u
 #define NPU_WIFI_STATS_RXD_ERROR 76u
@@ -1403,14 +1409,16 @@ enum npu_wifi_rx_result npu_wifi_rx_process_chain(uint32_t selector)
     if (!granted)
         return NPU_WIFI_RX_RETRY;
     uintptr_t direct_slot = work->base + work->producer * NPU_WIFI_RX_DIRECT_WORK_SIZE;
-    bool space = true;
+    uint32_t needed = merge ? 1u : chain.count;
+    uint32_t slots = needed;
     if (merge) {
-        space = (npu_mmio_read8(direct_slot + NPU_WIFI_RX_WORK_FLAGS) & NPU_WIFI_RX_WORK_VALID) == 0u;
+        if ((npu_mmio_read8(direct_slot + NPU_WIFI_RX_WORK_FLAGS) & NPU_WIFI_RX_WORK_VALID) != 0u)
+            slots = 0u;
     } else {
         for (uint32_t entry = 0u; entry < chain.count; ++entry) {
             uintptr_t slot = wifi_rx_fragment_slot(work, work->producer + entry);
             if ((npu_mmio_read8(slot + NPU_WIFI_RX_FRAGMENT_FLAGS) & NPU_WIFI_RX_WORK_VALID) != 0u) {
-                space = false;
+                slots = entry;
                 break;
             }
         }
@@ -1422,9 +1430,20 @@ enum npu_wifi_rx_result npu_wifi_rx_process_chain(uint32_t selector)
         return NPU_WIFI_RX_RETRY;
     }
     uint16_t new_ids[NPU_WIFI_RX_CHAIN_MAX];
-    bool accepted = space && wifi_rx_reserve_chain(&chain, merge ? 1u : chain.count, new_ids);
-    if (space && !accepted)
-        wifi_stats_count(selector, NPU_WIFI_STATS_NO_BUFFER);
+    bool reserved = (merge || slots == needed) && wifi_rx_reserve_chain(&chain, needed, new_ids);
+    bool accepted = reserved && slots == needed;
+    wifi_stats_count(selector, NPU_WIFI_STATS_CHAIN);
+    wifi_stats_count(selector, merge ? NPU_WIFI_STATS_MERGE_CHAIN : NPU_WIFI_STATS_FRAGMENT_CHAIN);
+    if (!reserved) {
+        uint32_t available = (wifi_pool_write > wifi_pool_read ? wifi_pool_write : wifi_pool_write + NPU_WIFI_POOL_COUNT)
+                             - wifi_pool_read - 1u;
+        if (available < needed && available <= slots) {
+            wifi_stats_count(selector, merge ? NPU_WIFI_STATS_MERGE_NO_ID : NPU_WIFI_STATS_FRAGMENT_NO_ID);
+        } else if (!merge) {
+            for (uint32_t fragment = slots; fragment < needed; ++fragment)
+                wifi_stats_count(selector, NPU_WIFI_STATS_FRAGMENT_BUSY);
+        }
+    }
     npu_io_fence();
     uint32_t index = cursor->next;
     uint32_t dest = accepted && merge ? NPU_COMMAND_WINDOW |
@@ -1465,6 +1484,9 @@ enum npu_wifi_rx_result npu_wifi_rx_process_chain(uint32_t selector)
         const struct npu_wifi_rx_packet packet = {dest, new_ids[0], chain.total};
         wifi_rx_publish_direct(direct_slot, &packet, 0u, 0u, false);
         work->producer = (work->producer + 1u) % wifi_rx_direct_count(selector);
+    } else if (reserved && merge) {
+        npu_mmio_write16(wifi_pool_base + wifi_pool_write * 2u, new_ids[0]);
+        wifi_pool_write = wifi_pool_next(wifi_pool_write);
     } else if (accepted) {
         work->producer = (work->producer + chain.count) % NPU_WIFI_RX_WORK_COUNT;
     }

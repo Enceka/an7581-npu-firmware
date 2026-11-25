@@ -1317,6 +1317,18 @@ class FirmwarePair:
 
         logs = ([], [])
         runtime = mode == 'runtime'
+        pressure = mode in ('pool_empty', 'pool_short', 'late_work_busy', 'first_work_busy', 'both_empty')
+        start_read = 2999 if mode in ('pool_empty', 'both_empty') else 2998 if mode == 'pool_short' else 1536
+        visits = []
+        if pressure:
+            def visit(cpu, address, size, context):
+                visits.append(address)
+
+            for trace, address in ((stock, CODE + 0x6AA2), (rebuilt, self.symbols['wifi_rx_ba_service'])):
+                trace.cpu.hook_add(UC_HOOK_CODE, visit, begin=address, end=address)
+            rebuilt.word(self.symbols['wifi_rx_ba_pending'], 1)
+            for trace in (stock, rebuilt):
+                trace.cpu.mem_write(GLOBAL + 0x37C9, b'\x04')
         if runtime and selector == 0:
             rebuilt.word(self.symbols['wifi_rx_rings'] + 1540, 0)
         for trace, log in zip((stock, rebuilt), logs):
@@ -1326,13 +1338,14 @@ class FirmwarePair:
                 trace.word(slot + 12, HOST_RX_DESTINATION + index * 2048)
             if mode == 'late_host_busy':
                 trace.word(host_ring + ((host_index + work_entries + 1) % 512) * 24, 1)
-            if mode == 'late_work_busy':
-                trace.cpu.mem_write(work_slots[-1] + (10 if merge else 8), b'\x01')
-            if mode == 'pool_short':
+            if mode in ('late_work_busy', 'first_work_busy', 'both_empty'):
+                slot = work_slots[-1 if mode == 'late_work_busy' else 0]
+                trace.cpu.mem_write(slot + (10 if merge else 8), b'\x01')
+            if pressure:
                 if trace.stock:
-                    trace.cpu.mem_write(GLOBAL + 0x2A80, struct.pack('<H', 2998))
+                    trace.cpu.mem_write(GLOBAL + 0x2A80, struct.pack('<H', start_read))
                 else:
-                    trace.word(self.symbols['wifi_pool_read'], 2998)
+                    trace.word(self.symbols['wifi_pool_read'], start_read)
             cpu_addresses = [cpu_source + index * 2048 for index in old_ids + [1536]]
             for address in set(address & ~0xFFF for address in cpu_addresses):
                 trace.cpu.mem_map(address, 0x1000)
@@ -1356,7 +1369,7 @@ class FirmwarePair:
 
         process = self.symbols['npu_wifi_rx_process_chain']
         drain = self.symbols['npu_wifi_rx_drain_host' if merge else 'npu_wifi_rx_drain_chain_host']
-        if mode in ('normal', 'runtime', 'incomplete'):
+        if pressure or mode in ('normal', 'runtime', 'incomplete'):
             stock.call(CODE + (0x7A56 if selector == 0 else 0x7D40), step_limit=100000)
         if runtime:
             rebuilt.hart = 1
@@ -1367,12 +1380,37 @@ class FirmwarePair:
         if mode == 'incomplete':
             assert result == 0 and logs[0] == logs[1] == []
             return
-        if mode in ('late_work_busy', 'pool_short'):
-            assert result == 2 and rebuilt.call(drain, selector) in (0, 0xFFFFFFFF)
-            assert logs[1] == [(address + 6, 2, (0x4000 if index + 1 == count else 0) | 1660)
-                               for index, address in enumerate(descriptors)] + [(csr, 4, (next_rx - 1) % 768)]
-            expected_read = 2998 if mode == 'pool_short' else 1536
-            assert rebuilt.cpu.mem_read(self.symbols['wifi_pool_read'], 4) == struct.pack('<I', expected_read)
+        if pressure:
+            assert result == 2 and not visits
+            assert rebuilt.cpu.mem_read(rebuilt_cursor + 8, 4) == struct.pack('<I', next_rx)
+            assert rebuilt.cpu.mem_read(rebuilt_work + 4, 4) == struct.pack('<I', work_index)
+            returned = int(merge and mode in ('late_work_busy', 'first_work_busy'))
+            assert rebuilt.cpu.mem_read(self.symbols['wifi_pool_read'], 4) == struct.pack('<I', start_read + returned)
+            assert rebuilt.cpu.mem_read(self.symbols['wifi_pool_write'], 4) == struct.pack('<I', returned)
+            expected_writes = [(address + 6, 2, (0x4000 if index + 1 == count else 0) | 1660)
+                               for index, address in enumerate(descriptors)]
+            if returned:
+                expected_writes.append((SRAM, 2, start_read))
+            expected_writes.append((csr, 4, (next_rx - 1) % 768))
+            assert logs[1] == expected_writes, (mode, logs[1], expected_writes)
+            busy = count if mode == 'first_work_busy' else 1 if mode == 'late_work_busy' else 0
+            empty = mode in ('pool_empty', 'pool_short', 'both_empty')
+            offsets = (0, 16, 116, 120, 124, 128, 132)
+            expected = (int(merge and empty), 0, 1, int(not merge), 0 if merge else busy,
+                        int(merge), int(not merge and empty))
+            for trace, slot in ((stock, GLOBAL + (0x2AA0 if selector else 0x2A8C)),
+                                (rebuilt, self.symbols['wifi_stats_base'] + selector * 4)):
+                counter_base = struct.unpack('<I', trace.cpu.mem_read(slot, 4))[0]
+                actual = tuple(struct.unpack('<I', trace.cpu.mem_read(counter_base + offset, 4))[0] for offset in offsets)
+                assert actual == expected, (trace.stock, mode, selector, lengths, actual, expected)
+            if returned:
+                assert logs[0] == logs[1]
+            published = 0 if merge else {'late_work_busy': count - 1, 'pool_short': 1}.get(mode, 0)
+            consumed = published + int(mode in ('late_work_busy', 'first_work_busy'))
+            assert stock.cpu.mem_read(stock_cursor, 4) == struct.pack('<I', next_rx)
+            assert stock.cpu.mem_read(producer_addr, 2) == struct.pack('<H', (work_index + published) % work_count)
+            assert stock.cpu.mem_read(GLOBAL + 0x2A80, 2) == struct.pack('<H', start_read + consumed)
+            assert stock.cpu.mem_read(GLOBAL + 0x2A68, 2) == struct.pack('<H', returned)
             return
         assert result == 1
         if mode in ('normal', 'runtime'):
@@ -1768,7 +1806,13 @@ def main():
     for selector, lengths in runtime_cases:
         pair.wifi_rx_chain(selector, True, lengths, 'runtime')
     counts['wifi_rx_runtime'] = len(runtime_cases)
-    chain_faults = tuple(itertools.product(range(2), ('late_work_busy', 'pool_short', 'late_host_busy', 'late_dma_stall')))
+    chain_pressure = tuple(itertools.product(range(2), (False, True), ((301, 201), (1001, 430, 390)),
+                                             ('pool_empty', 'both_empty', 'late_work_busy', 'first_work_busy')))
+    chain_pressure += tuple((selector, True, (1001, 430, 390), 'pool_short') for selector in range(2))
+    for case in chain_pressure:
+        pair.wifi_rx_chain(*case)
+    counts['wifi_rx_chain_pressure'] = len(chain_pressure)
+    chain_faults = tuple(itertools.product(range(2), ('late_host_busy', 'late_dma_stall')))
     for selector, fault in chain_faults:
         pair.wifi_rx_chain(selector, True, (1001, 430, 390), fault)
     host_rx_cases = tuple(itertools.product(range(2), (0, 2, 509, 510, 511),
