@@ -301,6 +301,34 @@ class FirmwarePair:
             assert stock.cpu.mem_read(GLOBAL + 0x2A38, 4) == rebuilt.cpu.mem_read(
                 self.symbols['wifi_rx_ba_now'], 4) == struct.pack('<I', tick)
 
+    def last_hart_mailbox(self):
+        stock, rebuilt = self.make(hart=7, status=1)
+        claim = 16
+        for trace in (stock, rebuilt):
+            for address in (PLIC_ENABLE, PLIC_DISABLE, PLIC_CLAIM & ~0xfff):
+                trace.cpu.mem_map(address, 0x1000)
+            trace.word(PLIC_ENABLE, 0x23)
+            trace.word(PLIC_DISABLE, 0xffffffef)
+        stock.cpu.reg_write(UC_RISCV_REG_SP, STACK)
+        stock.cpu.emu_start(CODE + 0x232, CODE + 0x266, count=200)
+        assert stock.cpu.reg_read(UC_RISCV_REG_PC) == CODE + 0x266
+        rebuilt.call(self.symbols['npu_stock_hart_init'], 7)
+        for address, value in ((PLIC_ENABLE, 0x23 | (1 << claim)),
+                               (PLIC_DISABLE, 0xffffffef & ~(1 << claim))):
+            for trace in (stock, rebuilt):
+                assert trace.cpu.mem_read(address, 4) == struct.pack('<I', value)
+        entry = GLOBAL + 0x2738 + 15 * 4
+        stock_handler, = struct.unpack('<I', stock.cpu.mem_read(entry, 4))
+        assert stock_handler == CODE + 0x2a3c
+        stock.call(stock_handler, 15)
+        rebuilt.word(PLIC_CLAIM, claim)
+        completions = []
+        rebuilt.cpu.hook_add(UC_HOOK_MEM_WRITE, lambda cpu, access, address, size, value, ctx:
+                             completions.append((size, value)), begin=PLIC_CLAIM, end=PLIC_CLAIM + 3)
+        assert rebuilt.call(self.symbols['npu_trap_dispatch'], 0x8000000b, FIXTURE, 0, 0) == FIXTURE
+        assert completions == [(4, claim)] and stock.mmio == rebuilt.mmio
+        assert rebuilt.mmio[-1] == ('write', rebuilt.slot + 12, 3)
+
     def boot_smoke(self, revision, strap, configuration, tdma):
         _, trace = self.make()
         trace.registers[0x194] = configuration
@@ -1731,15 +1759,17 @@ def main():
     for case in timer_cases:
         pair.timer_irq(*case)
     counts['plic_timer_irq'] = len(timer_cases)
-    for hart, command, synchronous in itertools.product(range(7), range(8), (0, 1)):
+    pair.last_hart_mailbox()
+    counts['hart7_mailbox_irq'] = 1
+    for hart, command, synchronous in itertools.product(range(8), range(8), (0, 1)):
         pair.registered_buffer(hart, command, synchronous)
-    counts['registered_buffer'] = 7 * 8 * 2
-    for hart in range(7):
+    counts['registered_buffer'] = 8 * 8 * 2
+    for hart in range(8):
         for command in range(16):
             for status_flags in (0x41, 0x48, 0x49):
                 pair.slot(hart, hart + 8, 0xABCD0000 | (command << 11) | status_flags, bool(command % 2))
                 counts['slot'] += 1
-        pair.slot(hart, ((hart + 1) % 7) + 8, 1, False)
+        pair.slot(hart, ((hart + 1) % 8) + 8, 1, False)
         pair.slot(hart, hart + 8, 1, False, stuck_ack=1 << hart)
         counts['slot'] += 2
     for function_type in range(16):

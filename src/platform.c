@@ -124,6 +124,8 @@ void npu_stock_boot_init(void)
 
 void npu_stock_hart_init(uint32_t hart_id)
 {
+    if (hart_id == NPU_HART_COUNT - 1u)
+        npu_plic_register_handler(NPU_MAILBOX_SOURCE_BASE + hart_id, npu_mailbox_interrupt);
     npu_plic_hart_init(hart_id);
 }
 
@@ -148,14 +150,13 @@ void npu_plic_hart_init(uint32_t hart_id)
 {
     if (hart_id >= NPU_HART_COUNT)
         return;
-    uint32_t mask = hart_id < NPU_HART_COUNT - 1u ? 1u << (NPU_MAILBOX_SOURCE_BASE + hart_id + 1u) : 0u;
+    uint32_t mask = 1u << (NPU_MAILBOX_SOURCE_BASE + hart_id + 1u);
     if (hart_id == 0u)
         mask |= 1u << (NPU_UART_SOURCE + 1u);
     if (hart_id == NPU_TIMER_HART)
         mask |= 1u << (NPU_TIMER_SOURCE + 1u);
     npu_mmio_write32(NPU_PLIC_CONTEXT_BASE, 0u);
-    if (mask != 0u)
-        npu_plic_enable_mask(0u, mask);
+    npu_plic_enable_mask(0u, mask);
 }
 
 void npu_main(void)
