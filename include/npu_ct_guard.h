@@ -12,19 +12,32 @@
  * singleton windows, and re-read every word before accepting a match. */
 static inline bool npu_ct_gateway_destination(uintptr_t ethernet)
 {
-    uint32_t high = (uint32_t)npu_mmio_read8(ethernet) << 16u |
-                    (uint32_t)npu_mmio_read8(ethernet + 1u) << 8u |
-                    npu_mmio_read8(ethernet + 2u);
-    uint32_t low = (uint32_t)npu_mmio_read8(ethernet + 3u) << 16u |
-                   (uint32_t)npu_mmio_read8(ethernet + 4u) << 8u |
-                   npu_mmio_read8(ethernet + 5u);
+    uint32_t high, low;
+    if ((ethernet & 1u) == 0u) {
+        uint32_t h0 = npu_mmio_read16(ethernet);
+        uint32_t h1 = npu_mmio_read16(ethernet + 2u);
+        uint32_t h2 = npu_mmio_read16(ethernet + 4u);
+        high = ((h0 & 0xffu) << 16u) | (h0 & 0xff00u) | (h1 & 0xffu);
+        low = ((h1 & 0xff00u) << 8u) | ((h2 & 0xffu) << 8u) | (h2 >> 8u);
+    } else {
+        high = (uint32_t)npu_mmio_read8(ethernet) << 16u |
+               (uint32_t)npu_mmio_read8(ethernet + 1u) << 8u |
+               npu_mmio_read8(ethernet + 2u);
+        low = (uint32_t)npu_mmio_read8(ethernet + 3u) << 16u |
+              (uint32_t)npu_mmio_read8(ethernet + 4u) << 8u |
+              npu_mmio_read8(ethernet + 5u);
+    }
     if ((high & 0x10000u) != 0u || (high | low) == 0u)
         return false;
     for (uintptr_t base = 0x1fb50030u; base <= 0x1fb50040u; base += 16u) {
         uint32_t prefix = npu_mmio_read32(base);
+        if (prefix != high)
+            continue;
         uint32_t first = npu_mmio_read32(base + 4u);
+        if (first != low)
+            continue;
         uint32_t last = npu_mmio_read32(base + 8u);
-        if (prefix == high && first == low && last == low &&
+        if (last == low &&
             npu_mmio_read32(base) == prefix &&
             npu_mmio_read32(base + 4u) == first &&
             npu_mmio_read32(base + 8u) == last)

@@ -56,6 +56,7 @@ struct native_state {
     uint32_t fe_pair;
     uint32_t fe_quarantine;
 #endif
+    uint32_t active_mask;
 };
 static struct native_state *volatile native_state;
 /* Fault-only FLUSH flag. Admission stays on host until a fresh firmware boot. */
@@ -251,6 +252,7 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
             if (state->pairs[i].inflight && !fault_gate)
                 status = -11;
         }
+        state->active_mask = 0u;
         goto unlock;
     }
     if (op == 4u) {
@@ -275,6 +277,7 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
             if ((native_src(pair) == src && pair->raw[6] <= raw[6]) ||
                 (native_dst(pair) == src && pair->raw[7] <= raw[6])) {
                 pair->active = 0u;
+                state->active_mask &= ~(1u << i);
                 if (pair->inflight)
                     status = -11;
             }
@@ -292,6 +295,7 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
             goto unlock;
         }
         pair->active = 0u;
+        state->active_mask &= ~(1u << slot);
         status = pair->inflight ? -11 : 0;
         goto unlock;
     }
@@ -333,6 +337,7 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
     }
     if (pair->inflight) {
         pair->active = 0u;
+        state->active_mask &= ~(1u << slot);
         status = -11;
         goto unlock;
     }
@@ -364,6 +369,7 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
                 close = true;
         if (close) {
             old->active = 0u;
+            state->active_mask &= ~(1u << i);
             if (old->inflight)
                 status = -11;
         }
@@ -397,6 +403,7 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
     for (uint32_t i = 0u; i < 14u; ++i)
         pair->raw[i] = raw[i];
     pair->active = 1u;
+    state->active_mask |= 1u << slot;
 unlock:
     native_unlock(lock);
 reply:
@@ -432,7 +439,60 @@ static void native_take(uint32_t selector, uint32_t buffer, uintptr_t packet, bo
  * no EtherType or transport field, so every later packet needs this gate. */
 static uint32_t native_be16(uintptr_t address)
 {
+    if ((address & 1u) == 0u) {
+        uint32_t v = npu_mmio_read16(address);
+        return ((v & 0xffu) << 8u) | (v >> 8u);
+    }
     return (uint32_t)npu_mmio_read8(address) << 8u | npu_mmio_read8(address + 1u);
+}
+static inline uint32_t native_ctz32(uint32_t mask)
+{
+    static const uint8_t table[32] = {
+        0u, 1u, 28u, 2u, 29u, 14u, 24u, 3u, 30u, 22u, 20u, 15u, 25u, 17u, 4u, 8u,
+        31u, 27u, 13u, 23u, 21u, 19u, 16u, 7u, 26u, 12u, 18u, 6u, 11u, 5u, 10u, 9u
+    };
+    return table[((mask & (0u - mask)) * 0x077cb531u) >> 27u];
+}
+static void native_read_macs(uintptr_t ethernet, uint32_t *d0, uint32_t *d1, uint32_t *s0, uint32_t *s1)
+{
+    if ((ethernet & 1u) == 0u) {
+        uint32_t h0 = npu_mmio_read16(ethernet);
+        uint32_t h1 = npu_mmio_read16(ethernet + 2u);
+        uint32_t h2 = npu_mmio_read16(ethernet + 4u);
+        uint32_t h3 = npu_mmio_read16(ethernet + 6u);
+        uint32_t h4 = npu_mmio_read16(ethernet + 8u);
+        uint32_t h5 = npu_mmio_read16(ethernet + 10u);
+        *d0 = h0 | (h1 << 16u);
+        *d1 = h2;
+        *s0 = h3 | (h4 << 16u);
+        *s1 = h5;
+    } else {
+        uint32_t b0 = npu_mmio_read8(ethernet);
+        uint32_t b1 = npu_mmio_read8(ethernet + 1u);
+        uint32_t b2 = npu_mmio_read8(ethernet + 2u);
+        uint32_t b3 = npu_mmio_read8(ethernet + 3u);
+        uint32_t b4 = npu_mmio_read8(ethernet + 4u);
+        uint32_t b5 = npu_mmio_read8(ethernet + 5u);
+        uint32_t b6 = npu_mmio_read8(ethernet + 6u);
+        uint32_t b7 = npu_mmio_read8(ethernet + 7u);
+        uint32_t b8 = npu_mmio_read8(ethernet + 8u);
+        uint32_t b9 = npu_mmio_read8(ethernet + 9u);
+        uint32_t b10 = npu_mmio_read8(ethernet + 10u);
+        uint32_t b11 = npu_mmio_read8(ethernet + 11u);
+        *d0 = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        *d1 = b4 | (b5 << 8u);
+        *s0 = b6 | (b7 << 8u) | (b8 << 16u) | (b9 << 24u);
+        *s1 = b10 | (b11 << 8u);
+    }
+}
+static bool native_macs_equal(const struct native_pair *pair, uint32_t d0, uint32_t d1, uint32_t s0, uint32_t s1)
+{
+    /* raw[10] = smac[0..3], raw[11] = smac[4..5] | dmac[0..1]<<16, raw[12] = dmac[2..5] */
+    uint32_t p_s0 = pair->raw[10];
+    uint32_t p_s1 = pair->raw[11] & 0xffffu;
+    uint32_t p_d0 = (pair->raw[11] >> 16u) | (pair->raw[12] << 16u);
+    uint32_t p_d1 = pair->raw[12] >> 16u;
+    return p_s0 == s0 && p_s1 == s1 && p_d0 == d0 && p_d1 == d1;
 }
 static bool native_packet_supported(uintptr_t ethernet, uint32_t available)
 {
@@ -520,9 +580,12 @@ int npu_native_fe_route(uintptr_t ethernet, uint32_t bytes, uint32_t tx[8])
         state->fe_stamp_generation[1] != state->fe_generation[1] ||
         state->endpoints[NATIVE_LAN1_ENDPOINT].blocked ||
         state->endpoints[NATIVE_LAN1_ENDPOINT].epoch != state->fe_stamp_epoch ||
-        bytes < 34u || !native_packet_supported(ethernet, bytes))
+        !state->active_mask || bytes < 34u || !native_packet_supported(ethernet, bytes))
         goto out;
-    for (uint32_t i = 0u; i < NATIVE_SLOTS; ++i) {
+    uint32_t d0, d1, s0, s1;
+    native_read_macs(ethernet, &d0, &d1, &s0, &s1);
+    for (uint32_t mask = state->active_mask; mask != 0u; mask &= mask - 1u) {
+        uint32_t i = native_ctz32(mask);
         struct native_pair *pair = &state->pairs[i];
         if (!pair->active || native_src(pair) != NATIVE_LAN1_ENDPOINT ||
             pair->raw[6] != state->fe_stamp_epoch ||
@@ -533,13 +596,7 @@ int npu_native_fe_route(uintptr_t ethernet, uint32_t bytes, uint32_t tx[8])
         if (dst >= NATIVE_LAN1_ENDPOINT || state->endpoints[dst].blocked ||
             state->endpoints[dst].epoch != pair->raw[7])
             continue;
-        const uint8_t *mac = (const uint8_t *)pair->raw + 40u;
-        bool equal = true;
-        for (uint32_t byte = 0u; byte < 6u; ++byte)
-            if (mac[byte] != npu_mmio_read8(ethernet + 6u + byte) ||
-                mac[byte + 6u] != npu_mmio_read8(ethernet + byte))
-                equal = false;
-        if (!equal)
+        if (!native_macs_equal(pair, d0, d1, s0, s1))
             continue;
         ++pair->inflight;
         state->fe_pair = i + 1u;
@@ -614,8 +671,8 @@ static uint32_t native_match(uint32_t selector, const struct npu_wifi_rx_packet 
                                uint32_t header_length)
 {
     struct native_state *state = native_state;
-    if (state == 0 || packet->length < 12u || header_length > packet->length ||
-        packet->length - header_length < 36u)
+    if (state == 0 || !state->active_mask || packet->length < 12u ||
+        header_length > packet->length || packet->length - header_length < 36u)
         return 0u;
     struct native_buffer *stamp = &state->buffers[packet->buffer_id];
     uint32_t endpoint_id = native_endpoint_id(selector, npu_mmio_read32(packet->address + 4u) & 0xffu);
@@ -626,20 +683,17 @@ static uint32_t native_match(uint32_t selector, const struct npu_wifi_rx_packet 
     uint32_t available = packet->length - header_length - 2u;
     if (!native_packet_supported(ethernet, available))
         return 0u;
-    for (uint32_t i = 0u; i < NATIVE_SLOTS; ++i) {
+    uint32_t d0, d1, s0, s1;
+    native_read_macs(ethernet, &d0, &d1, &s0, &s1);
+    for (uint32_t mask = state->active_mask; mask != 0u; mask &= mask - 1u) {
+        uint32_t i = native_ctz32(mask);
         struct native_pair *pair = &state->pairs[i];
         if (!pair->active || native_src(pair) != endpoint_id || pair->raw[6] != stamp->epoch)
             continue;
         uint32_t dst = native_dst(pair);
         if (state->endpoints[dst].blocked || state->endpoints[dst].epoch != pair->raw[7])
             continue;
-        const uint8_t *mac = (const uint8_t *)pair->raw + 40u;
-        bool equal = true;
-        for (uint32_t byte = 0u; byte < 6u; ++byte)
-            if (mac[byte] != npu_mmio_read8(ethernet + 6u + byte) ||
-                mac[byte + 6u] != npu_mmio_read8(ethernet + byte))
-                equal = false;
-        if (equal)
+        if (native_macs_equal(pair, d0, d1, s0, s1))
             return i + 1u;
     }
     return 0u;

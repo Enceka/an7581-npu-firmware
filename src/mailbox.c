@@ -891,8 +891,8 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
 #if NPU_CT_BANK1_GATE
     /* The first OPEN profile only authorizes FE24. Gateway traffic takes
      * the established host receive path even if the TDMA ring is full. */
-    if (length>=6u && npu_ct_gateway_destination(packet->address+offset) &&
-        (!(bank1_gate.mask & 2u) || bank1_gate.fault)) {
+    bool is_gateway = length >= 6u && npu_ct_gateway_destination(packet->address + offset);
+    if (is_gateway && (!(bank1_gate.mask & 2u) || bank1_gate.fault)) {
         native_unlock(pair_lock);
         npu_semaphore_release(lock,hart);
         return NPU_WIFI_RX_WORK_EMPTY;
@@ -911,7 +911,10 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
         wifi_stats_count(selector, NPU_WIFI_STATS_TDMA_FULL);
         return NPU_WIFI_RX_WORK_FULL;
     }
-    if (length >= 6u && npu_ct_gateway_destination(packet->address + offset)) {
+#if !NPU_CT_BANK1_GATE
+    bool is_gateway = length >= 6u && npu_ct_gateway_destination(packet->address + offset);
+#endif
+    if (is_gateway) {
         if (npu_ct_bridge_packet_supported(packet->address, packet->length, header_length))
             native_message = 0x7f8087ffu;
     } else {
@@ -1463,9 +1466,12 @@ static enum npu_wifi_rx_work_result wifi_rx_ba_receive(uintptr_t ba, uint32_t se
     if (window == 0u || (state != NPU_WIFI_RX_BA_STARTING && state != NPU_WIFI_RX_BA_ACTIVE))
         return NPU_WIFI_RX_WORK_BA_PENDING;
 
-    enum npu_wifi_rx_work_result result = wifi_rx_ba_flush_contiguous(ba, route->tid);
-    if (result != NPU_WIFI_RX_WORK_DONE)
-        return result;
+    enum npu_wifi_rx_work_result result = NPU_WIFI_RX_WORK_DONE;
+    if (wifi_rx_ba_pending != 0u) {
+        result = wifi_rx_ba_flush_contiguous(ba, route->tid);
+        if (result != NPU_WIFI_RX_WORK_DONE)
+            return result;
+    }
     if (state == NPU_WIFI_RX_BA_ACTIVE) {
         result = wifi_rx_ba_close_group(ba, route->tid, route->sequence, route->aggregation);
         if (result != NPU_WIFI_RX_WORK_DONE)
@@ -1494,7 +1500,8 @@ static enum npu_wifi_rx_work_result wifi_rx_ba_receive(uintptr_t ba, uint32_t se
         npu_mmio_write8(ba + NPU_WIFI_RX_BA_STATE, NPU_WIFI_RX_BA_ACTIVE);
         if (route->aggregation <= NPU_WIFI_RX_AMSDU_LAST) {
             npu_mmio_write16(ba + NPU_WIFI_RX_BA_LAST, sequence);
-            (void)wifi_rx_ba_flush_contiguous(ba, route->tid);
+            if (wifi_rx_ba_pending != 0u)
+                (void)wifi_rx_ba_flush_contiguous(ba, route->tid);
         } else if (state == NPU_WIFI_RX_BA_STARTING) {
             npu_mmio_write16(ba + NPU_WIFI_RX_BA_LAST, (sequence - 1u) & NPU_WIFI_RX_SEQ_MASK);
         }
