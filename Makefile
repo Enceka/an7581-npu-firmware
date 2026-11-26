@@ -10,6 +10,21 @@ CT_BRIDGE_GUARD ?= 0
 CT_SHORT_PAD ?= 0
 CT_TDMA_BANK ?= 0
 CT_NATIVE_PAIRS ?= 0
+CT_FE_GENERIC ?= 0
+CT_FE_NATIVE ?= 0
+CT_FE_SOURCE_PORT ?= 24
+CT_FE_MAX_FRAME ?= 1518
+ifneq ($(filter $(CT_FE_NATIVE),0 1),$(CT_FE_NATIVE))
+$(error CT_FE_NATIVE must be 0 or 1)
+endif
+ifeq ($(CT_FE_NATIVE),1)
+ifneq ($(CT_NATIVE_PAIRS):$(CT_FE_GENERIC),1:1)
+$(error CT_FE_NATIVE=1 requires CT_NATIVE_PAIRS=1 CT_FE_GENERIC=1)
+endif
+endif
+ifneq ($(filter $(CT_FE_GENERIC),0 1),$(CT_FE_GENERIC))
+$(error CT_FE_GENERIC must be 0 or 1)
+endif
 ifneq ($(filter $(CT_NATIVE_PAIRS),0 1),$(CT_NATIVE_PAIRS))
 $(error CT_NATIVE_PAIRS must be 0 or 1)
 endif
@@ -42,11 +57,13 @@ FLAGS := -march=$(ARCH) -mabi=ilp32 -mcmodel=medany -mno-relax -msmall-data-limi
 FLAGS += -B$(TOOLCHAIN)/bin/
 FLAGS += -DNPU_CT_BRIDGE_GUARD=$(CT_BRIDGE_GUARD) -DNPU_CT_SHORT_PAD=$(CT_SHORT_PAD) -DNPU_CT_TDMA_BANK=$(CT_TDMA_BANK)
 FLAGS += -DNPU_CT_NATIVE_PAIRS=$(CT_NATIVE_PAIRS)
+FLAGS += -DNPU_CT_FE_NATIVE=$(CT_FE_NATIVE)
+FLAGS += -DNPU_CT_FE_GENERIC=$(CT_FE_GENERIC) -DNPU_CT_FE_SOURCE_PORT=$(CT_FE_SOURCE_PORT) -DNPU_CT_FE_MAX_FRAME=$(CT_FE_MAX_FRAME)
 FW ?= npu_rv32.bin
 DATA ?= npu_data.bin
-OBJECTS := build/payload.o build/instructions.o build/platform.o build/uart.o build/mailbox.o build/wifi_host_rx.o build/tunnel.o
+OBJECTS := build/payload.o build/instructions.o build/platform.o build/uart.o build/mailbox.o build/wifi_host_rx.o build/tunnel.o build/fe_bridge.o
 
-.PHONY: all bootstrap inspect check evidence encoding-experiment host-test ct-guard-test ct-short-pad-test stock-diff boot-smoke ram-payload clean
+.PHONY: all bootstrap inspect check evidence encoding-experiment host-test ct-guard-test ct-short-pad-test stock-diff boot-smoke ram-payload fe-fault-latch-test clean
 all: build/libnpu-payload.a build/lab.elf build/lab.dis build/lab.attributes
 
 bootstrap:
@@ -64,7 +81,7 @@ build/instructions.o: src/instructions.S | build
 build/start.o: src/start.S | build
 	$(CC) $(FLAGS) -c $< -o $@
 
-build/platform.o: src/platform.c include/npu_platform.h include/npu_mailbox.h | build
+build/platform.o: src/platform.c include/npu_platform.h include/npu_mailbox.h build/.ct-fe-generic-$(CT_FE_GENERIC)-$(CT_FE_SOURCE_PORT)-$(CT_FE_MAX_FRAME) | build
 	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
 
 build/uart.o: src/uart.c include/npu_platform.h | build
@@ -86,10 +103,23 @@ build/.ct-native-pairs-$(CT_NATIVE_PAIRS): | build
 	rm -f build/.ct-native-pairs-0 build/.ct-native-pairs-1
 	touch $@
 
-build/mailbox.o: src/mailbox.c include/npu_mailbox.h include/npu_platform.h include/npu_ct_guard.h include/npu_native_pairs.h build/.ct-bridge-guard-$(CT_BRIDGE_GUARD) build/.ct-short-pad-$(CT_SHORT_PAD) build/.ct-tdma-bank-$(CT_TDMA_BANK) build/.ct-native-pairs-$(CT_NATIVE_PAIRS) | build
+build/.ct-fe-native-$(CT_FE_NATIVE): | build
+	rm -f build/.ct-fe-native-*
+	touch $@
+
+build/mailbox.o build/fe_bridge.o: build/.ct-fe-native-$(CT_FE_NATIVE)
+
+build/.ct-fe-generic-$(CT_FE_GENERIC)-$(CT_FE_SOURCE_PORT)-$(CT_FE_MAX_FRAME): | build
+	rm -f build/.ct-fe-generic-*
+	touch $@
+
+build/fe_bridge.o: src/fe_bridge.c build/.ct-fe-generic-$(CT_FE_GENERIC)-$(CT_FE_SOURCE_PORT)-$(CT_FE_MAX_FRAME) | build
 	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
 
-build/wifi_host_rx.o: src/wifi_host_rx.c | build
+build/mailbox.o: src/mailbox.c include/npu_mailbox.h include/npu_platform.h include/npu_ct_guard.h include/npu_native_pairs.h build/.ct-bridge-guard-$(CT_BRIDGE_GUARD) build/.ct-short-pad-$(CT_SHORT_PAD) build/.ct-tdma-bank-$(CT_TDMA_BANK) build/.ct-native-pairs-$(CT_NATIVE_PAIRS) build/.ct-fe-generic-$(CT_FE_GENERIC)-$(CT_FE_SOURCE_PORT)-$(CT_FE_MAX_FRAME) | build
+	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
+
+build/wifi_host_rx.o: src/wifi_host_rx.c build/.ct-native-pairs-$(CT_NATIVE_PAIRS) | build
 	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
 
 build/tunnel.o: src/tunnel.c | build
@@ -132,6 +162,11 @@ build/ram-npu_rv32.bin: build/lab.elf
 ram-payload: build/ram-npu_rv32.bin
 	python3 tools/ram_payload.py --build build
 
+fe-fault-latch-test: all
+	@test "$(CT_FE_NATIVE)" = 1 || { echo 'fe-fault-latch-test requires the ABI3 FE native build profile' >&2; exit 1; }
+	python3 tools/fe_fault_latch_diff.py --firmware $(FW) --data $(DATA) --elf build/lab.elf --output build/fe-fault-latch-diff.json
+	python3 tests/fault_latch_decode_test.py
+
 host-test: | build
 	$(HOST_CC) -DNPU_HOST_TEST -Iinclude -std=c11 -O2 -Wall -Wextra -Werror tests/stock_protocol_test.c src/mailbox.c src/wifi_host_rx.c src/tunnel.c src/uart.c -o build/stock_protocol_test
 	build/stock_protocol_test
@@ -147,4 +182,4 @@ ct-short-pad-test: | build
 clean:
 	rm -rf build
 
--include build/payload.d build/platform.d build/uart.d build/mailbox.d build/wifi_host_rx.d build/tunnel.d
+-include build/payload.d build/platform.d build/uart.d build/mailbox.d build/wifi_host_rx.d build/tunnel.d build/fe_bridge.d

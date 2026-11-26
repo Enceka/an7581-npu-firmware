@@ -2,6 +2,8 @@
 
 当前产物为 `build/lab.elf` 和独立 RAM 载荷。原厂加载地址、八核复位写序和 host 同步 mailbox 已在原厂 `Image` 与 DT 中闭合，参见 [加载与地址契约](firmware-contract.md)。
 
+可选 native MAC pair / FE 配置、ABI3 和当前 RAM 验收状态单独记录在 [native pair / FE](native-pair-gate.md)。下文保留原厂兼容阶段的历史对照。
+
 ## 已实现
 
 - 8-hart M-mode 启动骨架、每核 16 KiB 实验栈、BSS 初始化、trap/PLIC 和 UART。hart0 初始化 10 ms 定时器，hart2 处理 timer IRQ，更新 BA 时钟。

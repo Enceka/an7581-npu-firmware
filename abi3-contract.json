@@ -1,0 +1,106 @@
+{
+  "mailbox_total_bytes": 72,
+  "common_header_bytes": 8,
+  "payload_bytes": 64,
+  "request_bytes": 56,
+  "response_status_offset_payload": 56,
+  "response_caps_offset_payload": 60,
+  "mailbox_type": 1,
+  "mailbox_function": 34,
+  "magic": "0x43545031",
+  "abi": 3,
+  "caps": 63,
+  "new_cap": {
+    "LAN1_SOURCE": 16,
+    "CPU_FALLBACK": 32
+  },
+  "existing_ops": {
+    "CAPS": 0,
+    "PUT": 1,
+    "REVOKE": 2,
+    "FLUSH": 3,
+    "ENDPOINT_REVOKE": 4
+  },
+  "new_ops": {
+    "FE_QUIESCE": 5,
+    "FE_ARM": 6
+  },
+  "endpoint": {
+    "selector": 2,
+    "id": 24,
+    "bss": 0,
+    "internal_index": 512
+  },
+  "control_request": {
+    "nonzero": [
+      "magic",
+      "abi_and_op",
+      "generation",
+      "src_epoch",
+      "src_wcid=24",
+      "src_selector=2"
+    ],
+    "zero": [
+      "slot",
+      "token",
+      "dst_epoch",
+      "dst_wcid",
+      "dst_selector",
+      "src_bss",
+      "dst_bss",
+      "smac",
+      "dmac",
+      "reserved"
+    ],
+    "status_input": -115
+  },
+  "quiesce": {
+    "host_precondition": "Both IFC actions disabled and verified before this command",
+    "epoch": "Same requested epoch/generation for retries; after an ARM the next quiesce requires a strictly newer source epoch",
+    "behavior": "Close FE native admission immediately and retire all pairs involving the wired endpoint; disable FE owner so queued old packets drain through generic PPE2 fallback; return -EAGAIN until full channel completion, freepool baseline, empty FIFO and 20ms quiet; then return 0",
+    "generation": "Must not be older than accepted native policy generation",
+    "fault": "Return -EIO for owner fault or stop_requested"
+  },
+  "arm": {
+    "precondition": "Matching acknowledged QUIESCE epoch/generation; old FOE state invalidated by host; no firmware fault",
+    "behavior": "Request enabled=1, return -EAGAIN until service hart clears its quiesced ACK; then publish source epoch permission and return0; host enables IFC only after ACK",
+    "idempotent": "Identical repeated ARM is accepted while that epoch remains armed"
+  },
+  "put_lan1_source": {
+    "source": "selector2/id24/bss0; exact armed epoch/generation",
+    "destination": "WLAN selector0/1, id1..255, bss0..63; actual receive ring initialized",
+    "host_constraint": "same bridge; VLAN disabled; physical managed LAN1 and physical-radio WLAN owner; permitted FDB/STP; valid distinct unicast MACs; station max150 on host",
+    "retirement": "Any policy or endpoint lifecycle change first closes IFC and completes QUIESCE, then ordinary revoke/flush invalidates FOE, then ARM newepoch and enable IFC"
+  },
+  "fe_data_path": {
+    "stamp": "Capture current armed epoch/generation under native lock in the same critical section as actual FIFO pop",
+    "hit": "Revalidate stamp, active pair, both endpoint epochs, unblocked endpoints, exact MACs and supported untagged IP shape; reserve pair inflight under the same lock",
+    "output": "IPv4 word0 0x2270, IPv6 word0 0x0270; preserve original metadata except word5 route PSE4 NBQ1 for native hit; all misses PSE8 NBQ1; after final route selection, generic PSE8 IPv4 clears word5[22:20] inherited from a reused IPv6 UNB row; native PSE4 and IPv6 retain metadata",
+    "completion": "FE assembly boundary: channel7 RXCMD_OUT and RXMBI_OUT exact deltas and empty TX slots release FE-owned pair ref; host additionally drains PPE lookup and manages WED/station lifecycle before reusing FOE/destination",
+    "cpu_learning": "No synthetic epoch field; real LAN1/source metadata retained. Host verifies current ARM and current pair/FOE ownership before binding",
+    "put_quarantine": "Every new PUT clears a held unreserved FE stamp and snapshots real channel7 FIFO occupancy under native lock; those queued tokens drain as fallback before fresh stamps are permitted"
+  },
+  "required_rejection_tests": [
+    "total length64/71/73",
+    "ABI1/2/4",
+    "control nonzero reserved fields",
+    "stale QUIESCE or ARM epoch",
+    "ARM before drain ACK",
+    "PUT wired source before ARM",
+    "PUT wrong armed generation",
+    "same-epoch replay after quiesce",
+    "source2->destination2",
+    "source3",
+    "old FE backlog crossing policy/endpoint change",
+    "revoke during short-pad or delayed RXMBI"
+  ],
+  "existing_ops_enforcement": "FLUSH/endpoint revoke received while armed closes FE native admission and invalidates ARM ACK; when already quiesced they preserve matching ACK/epoch",
+  "fault_cpu_fallback": {
+    "capability_bit": 32,
+    "operation": 3,
+    "flags": 1,
+    "ack": "WLAN TDMA doorbell producer closed, both selectors; outstanding owners retained",
+    "clear": "fresh firmware boot",
+    "ordinary_flush": "flags=0 preserves reversible native revoke"
+  }
+}

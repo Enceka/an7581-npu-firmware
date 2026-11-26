@@ -9,18 +9,18 @@ def run(pair):
     checks=[]; packets=0; controls=0
     for selector in (0,1):
         t=Native(pair)
-        assert t.command()==(0,15)
+        assert t.command()==(0,63)
         # ABI1 and illegal wired endpoints remain outside admission.
-        for abi,src,dst,sw,dw,bss in [(1,selector,2,2,24,0),(2,2,0,24,3,0),
-                (2,selector,2,2,23,0),(2,selector,2,2,25,0),(2,selector,3,2,24,0),
-                (2,selector,2,2,24,1),(2,selector,2,2,256,0)]:
+        for abi,src,dst,sw,dw,bss in [(1,selector,2,2,24,0),
+                (3,selector,2,2,23,0),(3,selector,2,2,25,0),(3,selector,3,2,24,0),
+                (3,selector,2,2,24,1),(3,selector,2,2,256,0)]:
             raw=bytearray(72)
             struct.pack_into('<4I',raw,0,0x10,34,0x43545031,abi|1<<16)
             struct.pack_into('<IIQIIHHBBBB',raw,16,0,1,1,1,1,sw,dw,src,dst,0,bss)
             raw[48:54]=SMAC;raw[54:60]=DMAC
             status,caps=t.command(raw=raw)
-            assert status==-22 and caps==(0 if abi==1 else 15)
-        assert t.command(1,src=selector,dst=2,swcid=2,dwcid=24)==(0,15)
+            assert status==-22 and caps==(0 if abi==1 else 63)
+        assert t.command(1,src=selector,dst=2,swcid=2,dwcid=24)==(0,63)
         t.drain_quarantine()
         for family in (4,6):
             for tcp in (False,True):
@@ -41,34 +41,34 @@ def run(pair):
         # One packet owns the real TDMA reference. Wired revoke must wait for
         # both completion detach and final FIFO pop, then retire its epoch.
         p=t.take(selector=selector,wcid=2);assert t.submit(p)[0]==1
-        assert t.command(4,src=2,swcid=24,sepoch=1)==(-11,15)
+        assert t.command(4,src=2,swcid=24,sepoch=1)==(-11,63)
         stale=t.take(selector=selector,wcid=2);assert t.submit(stale)[0]==0;t.release(stale)
-        assert t.command(1,token=2,src=selector,dst=2,swcid=2,dwcid=24)==(-11,15)
+        assert t.command(1,token=2,src=selector,dst=2,swcid=2,dwcid=24)==(-11,63)
         t.complete(p,lock_retry=True)
-        assert t.command(4,src=2,swcid=24,sepoch=1)==(-11,15)
+        assert t.command(4,src=2,swcid=24,sepoch=1)==(-11,63)
         assert t.r.call(pair.symbols['npu_wifi_rx_tdma_complete'])==1
-        assert t.command(4,src=2,swcid=24,sepoch=1)==(0,15)
-        assert t.command(1,token=2,src=selector,dst=2,swcid=2,dwcid=24)==(-116,15)
-        assert t.command(1,token=2,src=selector,dst=2,swcid=2,dwcid=24,depoch=2)==(0,15)
+        assert t.command(4,src=2,swcid=24,sepoch=1)==(0,63)
+        assert t.command(1,token=2,src=selector,dst=2,swcid=2,dwcid=24)==(-116,63)
+        assert t.command(1,token=2,src=selector,dst=2,swcid=2,dwcid=24,depoch=2)==(0,63)
         t.drain_quarantine()
         old=t.take(selector=selector,wcid=2)
-        assert t.command(3)==(0,15)
-        assert t.command(1,token=3,src=selector,dst=2,swcid=2,dwcid=24,depoch=2,generation=2)==(0,15)
+        assert t.command(3)==(0,63)
+        assert t.command(1,token=3,src=selector,dst=2,swcid=2,dwcid=24,depoch=2,generation=2)==(0,63)
         t.drain_quarantine();assert t.submit(old)[0]==0;t.release(old)
         new=t.take(selector=selector,wcid=2);assert t.submit(new)[0]==1;t.complete(new)
         checks.append(f'WLAN selector {selector}: wired revoke waits actual TDMA completion, rejects old epoch, policy generation flush rejects old caller buffer')
         for args in (dict(src=2,swcid=23),dict(src=2,swcid=25),dict(src=3,swcid=24),dict(src=2,swcid=24,sepoch=0)):
-            assert t.command(4,**args)==(-22,15)
+            assert t.command(4,**args)==(-22,63)
         controls+=t.counter
     # Wired admission needs only the source WLAN receive ring. It neither
     # indexes quarantine[2] nor consults a fictitious third WLAN ring.
-    t=Native(pair);assert t.command()==(0,15)
+    t=Native(pair);assert t.command()==(0,63)
     ring_size=4+768*2
     t.r.word(pair.symbols['wifi_rx_rings'],0)
-    assert t.command(1,src=1,dst=2,swcid=2,dwcid=24)==(0,15)
-    assert t.command(1,slot=1,token=2,src=1,dst=0,swcid=2,dwcid=3)==(-11,15)
+    assert t.command(1,src=1,dst=2,swcid=2,dwcid=24)==(0,63)
+    assert t.command(1,slot=1,token=2,src=1,dst=0,swcid=2,dwcid=3)==(-11,63)
     t.r.word(pair.symbols['wifi_rx_rings']+ring_size,0)
-    assert t.command(1,slot=1,token=2,src=1,dst=2,swcid=2,dwcid=24)==(-11,15)
+    assert t.command(1,slot=1,token=2,src=1,dst=2,swcid=2,dwcid=24)==(-11,63)
     checks.append('wired destination uses a distinct endpoint and only the actual source WLAN ring')
     controls+=t.counter
     return dict(passed=True,packet_cases=packets,mailbox_commands=controls,checks=checks)

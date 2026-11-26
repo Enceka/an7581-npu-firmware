@@ -11,14 +11,17 @@
 
 ## 阶段 1：重建原厂功能（当前目标）
 
-当前已实现启动骨架、trap/PLIC、UART、mailbox 常规分派、Connac2 双 RX 环、单段与多段补环、单段 RX 分类、host 工作队列与 DMA、TDMA 提交和回收，以及 Connac2 的 RX 与 host DMA hart 调度。BA 已覆盖 MPDU/A‑MSDU 重排、BAR、删站、单段补环缺 ID 清队和 10 ms 时钟巡检。下一步补齐剩余控制面，并制作带实验摘要校验的隔离 RAM FIT。进度见 [阶段一状态](docs/stock-baseline-status.md)。
+当前已实现 8-hart 启动与调度、mailbox、Connac2 双 RX 环、BA 重排、host DMA、双 PPE TDMA，以及可选的 native MAC pair 和 FE LAN1 入口。匹配的 OpenWrt host 通过 ABI3 QUIESCE/ARM 管理有线入口，并以 endpoint epoch、引用计数、完成屏障和 failclose 处理撤权。构建开关、加载契约及验收向量见 [native pair / FE](docs/native-pair-gate.md)。
 
-- **闭合加载契约**：原厂代码/数据物理目的地和 host 启动寄存器已确认；接着验证 reset PC、共享区参数和地址范围，再制作隔离 RAM 启动产物。
-- **重建启动运行时**：按证据复现 hart 分流、gp、BSS、各 hart 栈、trap/PLIC、UART、时钟/reset 和初始化门控；未确认的部分先保留为显式配置或禁用路径。
-- **重建数据与 mailbox**：继续还原 `npu_data.bin` 字段，补齐槽 1、特殊 host slot、消息/应答及失败语义；在实机验证已完成离线差分的异步发送信号量。
-- **恢复现有调用方行为**：逐项列出并复现 `npu_wifi.ko`、`hostadpt.ko`、`mt7916_ap.ko` 依赖的接口、Wi-Fi offload 配置、STA/descriptor/counter 等行为及诊断入口。
-- **差异测试**：在原厂固件基准上采集每项现有请求的输入、输出、返回值、时序和失败行为；新实现按相同向量对照。
-- **验收**：既有 host mailbox 请求逐项兼容；启动、CSR/异常、数据映射和现有 Wi-Fi offload 回归通过；失败/超时行为可观察。未达到这些条件前，不把替代镜像标为原厂兼容版本。
+- **已完成的 fence1 RAM 验收**：LAN1↔WLAN 十个 90 秒方向，覆盖两次 link cycle、MTU 切换与 policy off/re-enable；另完成 FDB flush、流中 off/nft 撤权、站点断开重连和同射频 Mac↔1.215 的 P1/P4 双向转发。
+- **已完成的 ipv4meta1 修复**：复用旧 IPv6 UNB 行的 IPv4 generic 报文会继承 word5 `[22:20]`。在 native 路由判定后，仅为 PSE8 IPv4 回注清除此字段；IPv6 和 native PSE4 保留原 metadata。
+- **已完成的修复对照**：旧 fence1 上 exact IPv6 seed `0x2630` 被 IPv4 源端口 50119 复用后握手超时；ipv4meta1 在同样 seed/复用条件下将 RX `0x63f00000` 归一为 TX `0x80800000`，目标端口和两侧控制端口都收到完整 SSH KEXINIT。独立判定与六项反例检查通过。
+- **已完成的 ipv4meta1 回归**：2,888 包 IPv4/IPv6 交付、128 次完整 SSH 连接及每次双向 64 KiB 数据校验，以及 LAN1↔WLAN 双向各 90 秒转发（947.081 / 1204.344 Mbps，整机 CPU 1.209% / 3.103%）。LAN1 generic 修复与无线互传分别采样；生命周期结果按版本记录。
+- **当前版本与构建**：hostbusy1 使用 ABI3 / caps63，27,760 字节 NPU 代码摘要 `0c22adc3cdb81c9fc28831dfe55f5dcb10bbac8e5390e648022353237abedb11`。sticky CPU 回退为满环保留所有权，并防止普通包插入尚未完成的分片链；恢复、释放锁竞争、实际 hart 3 调度与 72 组非 fallback 对照通过，默认配置 5,485 组 stock 对照及 1,574 组边界/故障测试通过。本地 `build/` 的 ABI1 文件保留为历史产物。故障路径在停止 PPE 前关闭 WLAN TDMA，并建立 CPU 回退路由，完成切换后允许站点以 CPU 路径重连。
+- **当前已通过的板测**：wlangate2 `active-fault2` 的两条原连接在故障后均保持 20 个正吞吐窗口；wlangate3 `wireless-paced-fault1` 以 100 Mbps 发送，故障后最小窗口 98.538 Mbps；`reassociate2` 完成 2.4/5 GHz 重连、8 项 IPv4/IPv6 管理探测和双频各两个方向的软件转发。
+- **已完成的 hostbusy1 板测**：`fault-wireless-light1` 的 35 秒满载无线原连接连续性、四项软件转发、12 项管理探测及 LAN1 重开均通过；切换后最低窗口 190.663 Mbps。流中使用轻量快照，PPE 全表核验在流后完成。`mac-long1` 完成 LAN1→Mac Wi-Fi 660 秒、1262.203 Mbps，整机 CPU 平均 3.767%；72,930,454 个 FE 包全部完成，fault/drop 及结束时 inflight 为零，22 个相邻采样区间持续推进，最大 inactive 900 ms。
+- **已完成的站点活跃时间检查**：rxactivity1 的 active1/idle1 均采集 31 组缓存样本；活动流最大 inactive 1000 ms，无变化的 RX 缓存未刷新活跃时间，站点身份与 epoch 稳定。本版长稳中的关联、native 表项和数据流软件 CT 计数保持稳定。ipv4meta1 早前保留一包引用及 RXCMD/RXMBI 不齐的停滞现场继续作为历史记录。
+- **后续范围**：继续按实际流量与现有调用方覆盖扩展，隧道数据面及新的自定义指令另行验收。发布前固定源码、匹配 host、工具链、载荷摘要和恢复路径。
 
 ## 阶段 2：隔离验证自定义指令
 

@@ -65,6 +65,34 @@ def main():
             native_pairs = int.from_bytes(section.data()[offset:offset + 4], 'little')
             if native_pairs != 1 or (guard_profile, short_pad, bank_profile) != (2, 1, 2):
                 raise SystemExit('Unknown or unguarded CT native pairs profile')
+        generic = None
+        symbols = elf.get_section_by_name('.symtab')
+        generic_symbol = symbols.get_symbol_by_name('npu_ct_fe_generic_profile')
+        if generic_symbol:
+            def words(name, count):
+                symbol = symbols.get_symbol_by_name(name)[0]
+                section = elf.get_section(symbol['st_shndx'])
+                offset = symbol['st_value'] - section['sh_addr']
+                raw = section.data()[offset:offset + 4 * count]
+                return [int.from_bytes(raw[n:n + 4], 'little') for n in range(0, len(raw), 4)]
+            if words('npu_ct_fe_generic_profile', 1) != [1]:
+                raise SystemExit('Unknown generic FE profile')
+            config = words('npu_fe_fallback_config', 5)
+            if not (config[0] <= 31 and config[1] == 14 and
+                    54 <= config[2] <= 1518 and config[3:] == [8, 1]):
+                raise SystemExit('Unexpected generic FE bounds or route')
+            names = ['fe_bridge_pool', 'fe_bridge_initialized', 'fe_bridge_acknowledged',
+                     'fe_runtime_owner', 'fe_runtime_started', 'fe_pool_initial_free',
+                     'npu_fe_last_capture', 'npu_fe_completion', 'npu_fe_control']
+            if symbols.get_symbol_by_name('npu_fe_fault_latch'):
+                names.append('npu_fe_fault_latch')
+            generic = dict(source_port=config[0], minimum_frame=config[1], maximum_frame=config[2],
+                           output_pse=config[3], output_nbq=config[4], channel=7,
+                           protocols=['IPv4', 'IPv6'], padding_operation=5,
+                           layout={name:dict(address=f"0x{symbols.get_symbol_by_name(name)[0]['st_value']:08x}",
+                                             bytes=symbols.get_symbol_by_name(name)[0]['st_size'])
+                                   for name in names})
+        fe_native = bool(symbols.get_symbol_by_name('npu_native_fe_route'))
         if (elf.elfclass != 32 or not elf.little_endian or elf['e_machine'] != 'EM_RISCV' or
                 elf['e_entry'] != 0x84000000 or text['sh_addr'] != elf['e_entry'] or
                 text['sh_size'] > 0x18000 or text.data() != code.read_bytes() or len(loads) != 1 or
@@ -86,9 +114,15 @@ def main():
         'ct_short_pad': bool(short_pad),
         'ct_tdma_bank_profile': bank_profile,
         'ct_native_pairs': bool(native_pairs),
+        'ct_fe_native': fe_native,
         'code': {**describe(code), 'npu_address': '0x84000000'},
         'data': {**describe(data), 'npu_address': '0x3e900000', 'host_address': '0x1e900000'},
     }
+    if native_pairs:
+        manifest.update(native_abi=3 if fe_native else 2,
+                        native_caps=63 if fe_native else 47)
+    if generic:
+        manifest['ct_fe_generic'] = generic
     output = build / 'ram-payload.json'
     output.write_text(json.dumps(manifest, indent=2) + '\n')
     print(f'PASS: raw RV32 payload and companion data verified: {output}')

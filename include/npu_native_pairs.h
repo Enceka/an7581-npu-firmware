@@ -11,7 +11,14 @@
 
 #define NATIVE_LOCK 27u
 #define NATIVE_SLOTS 32u
-#define NATIVE_CAPS 15u
+#if NPU_CT_FE_NATIVE
+#include "npu_fe_bridge.h"
+#define NATIVE_CAPS 63u
+#define NATIVE_ABI 3u
+#else
+#define NATIVE_CAPS 47u
+#define NATIVE_ABI 2u
+#endif
 #define NATIVE_LAN1_SELECTOR 2u
 #define NATIVE_LAN1_ID 24u
 #define NATIVE_LAN1_ENDPOINT 512u
@@ -39,8 +46,21 @@ struct native_state {
     uint32_t quarantine[2];
     uint32_t generation[2];
     uint32_t newest_token;
+#if NPU_CT_FE_NATIVE
+    uint32_t fe_epoch;
+    uint32_t fe_generation[2];
+    uint32_t fe_armed;
+    uint32_t fe_quiesce_ack;
+    uint32_t fe_stamp_epoch;
+    uint32_t fe_stamp_generation[2];
+    uint32_t fe_pair;
+    uint32_t fe_quarantine;
+#endif
 };
 static struct native_state *volatile native_state;
+/* Fault-only FLUSH flag. Admission stays on host until a fresh firmware boot. */
+#define NATIVE_CPU_FALLBACK 1u
+static volatile uint32_t native_cpu_fallback;
 static struct {
     uint32_t pending;
     uint32_t pair;
@@ -102,6 +122,66 @@ static uint32_t native_prepare(void)
     return 1u;
 }
 
+#if NPU_CT_FE_NATIVE
+/* Called under native semaphore after the host has closed IFC ingress. */
+static int32_t native_fe_control(struct native_state *state, const uint32_t raw[14], uint32_t op)
+{
+    if (raw[2] || raw[3] || (!raw[4] && !raw[5]) || !raw[6] || raw[7] ||
+        raw[8] != NATIVE_LAN1_ID || raw[9] != NATIVE_LAN1_SELECTOR ||
+        raw[10] || raw[11] || raw[12] || raw[13])
+        return -22;
+    if (npu_fe_control.magic != 0x46454731u || npu_fe_control.stop_requested)
+        return -5;
+    uint32_t epoch = raw[6];
+    bool same = epoch == state->fe_epoch && raw[4] == state->fe_generation[0] &&
+                raw[5] == state->fe_generation[1];
+    if (op == 6u) {
+        if (!same || !state->fe_quiesce_ack)
+            return -116;
+        if (state->fe_armed)
+            return 0;
+        if (npu_fe_completion.inflight)
+            return -11;
+        struct native_endpoint *endpoint = &state->endpoints[NATIVE_LAN1_ENDPOINT];
+        if (endpoint->epoch != epoch)
+            return -116;
+        if (npu_fe_fallback_enable(1u))
+            return -11;
+        endpoint->blocked = 0u;
+        state->fe_armed = 1u;
+        return 0;
+    }
+    if (raw[5] < state->generation[1] ||
+        (raw[5] == state->generation[1] && raw[4] < state->generation[0]) ||
+        epoch < state->endpoints[NATIVE_LAN1_ENDPOINT].epoch ||
+        epoch < state->fe_epoch || (epoch == state->fe_epoch && (!same || state->fe_armed)))
+        return -116;
+    if (!same) {
+        state->fe_epoch = epoch;
+        state->fe_generation[0] = raw[4];
+        state->fe_generation[1] = raw[5];
+        state->fe_quiesce_ack = 0u;
+    }
+    state->fe_armed = 0u;
+    state->endpoints[NATIVE_LAN1_ENDPOINT].epoch = epoch;
+    state->endpoints[NATIVE_LAN1_ENDPOINT].blocked = 1u;
+    bool busy = false;
+    for (uint32_t i = 0u; i < NATIVE_SLOTS; ++i) {
+        struct native_pair *pair = &state->pairs[i];
+        if (native_src(pair) == NATIVE_LAN1_ENDPOINT || native_dst(pair) == NATIVE_LAN1_ENDPOINT) {
+            pair->active = 0u;
+            if (pair->inflight)
+                busy = true;
+        }
+    }
+    (void)npu_fe_fallback_enable(0u);
+    if (busy || state->fe_pair || npu_fe_completion.inflight || !npu_fe_control.quiesced)
+        return -11;
+    state->fe_quiesce_ack = 1u;
+    return 0;
+}
+#endif
+
 static uint32_t native_mailbox(uint32_t function, uint32_t address,
                                 uint32_t length, uint32_t *result)
 {
@@ -115,8 +195,9 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
         raw[i] = npu_mmio_read32(payload + i * 4u);
     int32_t status = -22;
     uint32_t caps = 0u;
-    if (raw[0] != 0x43545031u || (raw[1] & 0xffffu) != 2u ||
-        raw[13] != 0u || npu_mmio_read32(payload + 56u) != (uint32_t)-115)
+    if (raw[0] != 0x43545031u || (raw[1] & 0xffffu) != NATIVE_ABI ||
+        (raw[13] && ((raw[1] >> 16u) != 3u || raw[13] != NATIVE_CPU_FALLBACK)) ||
+        npu_mmio_read32(payload + 56u) != (uint32_t)-115)
         goto reply;
     uint32_t granted;
     uintptr_t lock = native_lock(&granted);
@@ -145,10 +226,29 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
     status = 0;
     if (op == 0u)
         goto unlock;
+    if (native_cpu_fallback && (op == 1u || op == 6u)) {
+        status = -5;
+        goto unlock;
+    }
+#if NPU_CT_FE_NATIVE
+    if (op == 5u || op == 6u) {
+        status = native_fe_control(state, raw, op);
+        goto unlock;
+    }
+#endif
     if (op == 3u) {
+        bool fault_gate = raw[13] == NATIVE_CPU_FALLBACK;
+        if (fault_gate)
+            native_cpu_fallback = 1u;
+#if NPU_CT_FE_NATIVE
+        if (state->fe_armed) {
+            state->fe_armed = 0u;
+            state->fe_quiesce_ack = 0u;
+        }
+#endif
         for (uint32_t i = 0u; i < NATIVE_SLOTS; ++i) {
             state->pairs[i].active = 0u;
-            if (state->pairs[i].inflight)
+            if (state->pairs[i].inflight && !fault_gate)
                 status = -11;
         }
         goto unlock;
@@ -159,6 +259,12 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
             status = -22;
             goto unlock;
         }
+#if NPU_CT_FE_NATIVE
+        if (state->fe_armed) {
+            state->fe_armed = 0u;
+            state->fe_quiesce_ack = 0u;
+        }
+#endif
         struct native_endpoint *endpoint = &state->endpoints[src];
         if (raw[6] >= endpoint->epoch) {
             endpoint->epoch = raw[6];
@@ -191,8 +297,13 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
     }
     bool wired_destination = dst_selector == NATIVE_LAN1_SELECTOR &&
                              dst_wcid == NATIVE_LAN1_ID && (raw[9] >> 24u) == 0u;
-    if (op != 1u || src_selector > 1u ||
-        !src_wcid || src_wcid > 255u ||
+    bool wired_source = false;
+#if NPU_CT_FE_NATIVE
+    wired_source = src_selector == NATIVE_LAN1_SELECTOR && src_wcid == NATIVE_LAN1_ID &&
+                   ((raw[9] >> 16u) & 255u) == 0u;
+#endif
+    if (op != 1u || (!wired_source && (src_selector > 1u || !src_wcid || src_wcid > 255u)) ||
+        (wired_source && wired_destination) ||
         (!wired_destination && (dst_selector > 1u || !dst_wcid || dst_wcid > 255u)) ||
         !raw[6] || !raw[7] || (!raw[4] && !raw[5]) ||
         !native_mac_valid((const uint8_t *)raw + 40u) ||
@@ -200,11 +311,18 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
         status = -22;
         goto unlock;
     }
-    if (!wifi_rx_rings[src_selector].count ||
+    if ((!wired_source && !wifi_rx_rings[src_selector].count) ||
         (!wired_destination && !wifi_rx_rings[dst_selector].count)) {
         status = -11;
         goto unlock;
     }
+#if NPU_CT_FE_NATIVE
+    if (wired_source && (!state->fe_armed || raw[6] != state->fe_epoch ||
+        raw[4] != state->fe_generation[0] || raw[5] != state->fe_generation[1])) {
+        status = -116;
+        goto unlock;
+    }
+#endif
     if (pair->raw[3] == token) {
         status = pair->active && native_equal(pair, raw) ? 0 : -116;
         goto unlock;
@@ -256,7 +374,14 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
      * packets retained in BA or caller state, while preserving TDMA refs. */
     for (uint32_t i = 0u; i < NPU_WIFI_POOL_COUNT; ++i)
         state->buffers[i].epoch = 0u;
-    state->quarantine[src_selector] = wifi_rx_rings[src_selector].count;
+#if NPU_CT_FE_NATIVE
+    state->fe_stamp_epoch = 0u;
+    /* Snapshot the real producer queue under the same lock as FIFO pop.
+     * A new pair cannot relabel an already queued FE token. */
+    state->fe_quarantine = npu_mmio_read32(0x1ec1206cu) & 255u;
+#endif
+    if (!wired_source)
+        state->quarantine[src_selector] = wifi_rx_rings[src_selector].count;
     for (uint32_t i = 0u; i < 2u; ++i) {
         struct native_endpoint *endpoint = &state->endpoints[ids[i]];
         if (epochs[i] > endpoint->epoch) {
@@ -344,6 +469,107 @@ static bool native_packet_supported(uintptr_t ethernet, uint32_t available)
                (proto != 0x86ddu || native_be16(transport + 6u));
     return false;
 }
+
+#if NPU_CT_FE_NATIVE
+int npu_native_fe_take(struct npu_fe_owner *owner)
+{
+    uint32_t granted;
+    uintptr_t lock = native_lock(&granted);
+    if (!granted)
+        return NPU_TUNNEL_RETRY;
+    int result = npu_fe_owner_take(owner);
+    struct native_state *state = native_state;
+    if (state && result == 2) {
+        state->fe_stamp_epoch = 0u;
+        state->fe_stamp_generation[0] = 0u;
+        state->fe_stamp_generation[1] = 0u;
+        if (state->fe_armed && !state->fe_quarantine && !state->endpoints[NATIVE_LAN1_ENDPOINT].blocked) {
+            state->fe_stamp_epoch = state->fe_epoch;
+            state->fe_stamp_generation[0] = state->fe_generation[0];
+            state->fe_stamp_generation[1] = state->fe_generation[1];
+        }
+        if (state->fe_quarantine)
+            --state->fe_quarantine;
+    }
+    native_unlock(lock);
+    return result;
+}
+
+int npu_native_fe_route(uintptr_t ethernet, uint32_t bytes, uint32_t tx[8])
+{
+    uint32_t granted;
+    uintptr_t lock = native_lock(&granted);
+    if (!granted)
+        return -11;
+    struct native_state *state = native_state;
+    int result = 0;
+    if (!state)
+        goto out;
+    /* An allocator retry after a match keeps the original pair reference;
+     * revoke waits until this already-admitted frame finishes assembly. */
+    if (state->fe_pair) {
+        result = 1;
+        goto out;
+    }
+    if (!state->fe_armed || !state->fe_stamp_epoch ||
+        state->fe_stamp_epoch != state->fe_epoch ||
+        state->fe_stamp_generation[0] != state->fe_generation[0] ||
+        state->fe_stamp_generation[1] != state->fe_generation[1] ||
+        state->endpoints[NATIVE_LAN1_ENDPOINT].blocked ||
+        state->endpoints[NATIVE_LAN1_ENDPOINT].epoch != state->fe_stamp_epoch ||
+        bytes < 34u || !native_packet_supported(ethernet, bytes))
+        goto out;
+    for (uint32_t i = 0u; i < NATIVE_SLOTS; ++i) {
+        struct native_pair *pair = &state->pairs[i];
+        if (!pair->active || native_src(pair) != NATIVE_LAN1_ENDPOINT ||
+            pair->raw[6] != state->fe_stamp_epoch ||
+            pair->raw[4] != state->fe_stamp_generation[0] ||
+            pair->raw[5] != state->fe_stamp_generation[1])
+            continue;
+        uint32_t dst = native_dst(pair);
+        if (dst >= NATIVE_LAN1_ENDPOINT || state->endpoints[dst].blocked ||
+            state->endpoints[dst].epoch != pair->raw[7])
+            continue;
+        const uint8_t *mac = (const uint8_t *)pair->raw + 40u;
+        bool equal = true;
+        for (uint32_t byte = 0u; byte < 6u; ++byte)
+            if (mac[byte] != npu_mmio_read8(ethernet + 6u + byte) ||
+                mac[byte + 6u] != npu_mmio_read8(ethernet + byte))
+                equal = false;
+        if (!equal)
+            continue;
+        ++pair->inflight;
+        state->fe_pair = i + 1u;
+        result = 1;
+        break;
+    }
+out:
+    if (result)
+        tx[5] = (tx[5] & 0x007fffffu) | 0x40800000u;
+    native_unlock(lock);
+    return result;
+}
+
+int npu_native_fe_complete(void)
+{
+    uint32_t granted;
+    uintptr_t lock = native_lock(&granted);
+    if (!granted)
+        return -11;
+    struct native_state *state = native_state;
+    if (state) {
+        if (state->fe_pair) {
+            struct native_pair *pair = &state->pairs[state->fe_pair - 1u];
+            if (pair->inflight)
+                --pair->inflight;
+            state->fe_pair = 0u;
+        }
+        state->fe_stamp_epoch = 0u;
+    }
+    native_unlock(lock);
+    return 0;
+}
+#endif
 
 /* Positive pair slot+1, zero miss. Caller holds pool and pair locks. */
 static uint32_t native_match(uint32_t selector, const struct npu_wifi_rx_packet *packet,

@@ -13,6 +13,7 @@ struct npu_wifi_host_rx_fragment {
 };
 
 #define NPU_WIFI_HOST_RX_DMA_TIMEOUT (-2)
+#define NPU_WIFI_HOST_RX_BUSY (-3)
 
 int npu_wifi_host_rx_import(void);
 int npu_wifi_host_rx_check_group(uint32_t queue, uint32_t count);

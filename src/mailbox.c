@@ -366,6 +366,14 @@ uint32_t npu_tunnel_table_alloc(void)
     return wifi_pool_base != 0u ? npu_sram_alloc(0x81u, NPU_TUNNEL_REGION_BYTES) : 0u;
 }
 
+#if NPU_CT_FE_GENERIC
+/* One retained external padding source, separate from the FE packet pool. */
+uint32_t npu_fe_pad_alloc(void)
+{
+    return wifi_pool_base != 0u ? npu_sram_alloc(0x86u, 64u) : 0u;
+}
+#endif
+
 #include "npu_native_pairs.h"
 
 static void npu_sram_fill_ids(uint32_t address, uint32_t count)
@@ -839,13 +847,15 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
     uint32_t free = (consumer - index - 1u) & (NPU_WIFI_TDMA_RING_SIZE - 1u);
     uintptr_t slot = wifi_rx_tdma_base + (selector * NPU_WIFI_TDMA_RING_SIZE + index) *
                      NPU_WIFI_TDMA_DESC_SIZE;
+
+#if !NPU_CT_NATIVE_PAIRS
     if (consumer >= NPU_WIFI_TDMA_RING_SIZE || free < 10u ||
         (npu_mmio_read32(slot + 4u) & NPU_WIFI_TDMA_DESC_AVAILABLE) == 0u) {
         wifi_stats_stage(selector, NPU_WIFI_STATS_PARSE_OR_TDMA, route, WIFI_COUNTED_TDMA);
         wifi_stats_count(selector, NPU_WIFI_STATS_TDMA_FULL);
         return NPU_WIFI_RX_WORK_FULL;
     }
-
+#endif
     uint32_t hart = npu_hart_id() & 0xffu;
     uint32_t granted;
     uintptr_t lock = npu_semaphore_acquire(NPU_WIFI_POOL_LOCK, hart, &granted);
@@ -864,6 +874,23 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
         npu_semaphore_release(lock, hart);
         return NPU_WIFI_RX_WORK_RETRY;
     }
+    /* This semaphore remains held through the TDMA doorbell. A fault FLUSH
+     * ACK therefore follows the last producer publication, including gateway
+     * traffic which has no native pair reference. Check before ring capacity
+     * so a stopped/full TDMA cannot block the existing host receive path. */
+    if (native_cpu_fallback) {
+        native_unlock(pair_lock);
+        npu_semaphore_release(lock, hart);
+        return NPU_WIFI_RX_WORK_EMPTY;
+    }
+    if (consumer >= NPU_WIFI_TDMA_RING_SIZE || free < 10u ||
+        (npu_mmio_read32(slot + 4u) & NPU_WIFI_TDMA_DESC_AVAILABLE) == 0u) {
+        native_unlock(pair_lock);
+        npu_semaphore_release(lock, hart);
+        wifi_stats_stage(selector, NPU_WIFI_STATS_PARSE_OR_TDMA, route, WIFI_COUNTED_TDMA);
+        wifi_stats_count(selector, NPU_WIFI_STATS_TDMA_FULL);
+        return NPU_WIFI_RX_WORK_FULL;
+    }
     if (length >= 6u && npu_ct_gateway_destination(packet->address + offset)) {
         if (npu_ct_bridge_packet_supported(packet->address, packet->length, header_length))
             native_message = 0x7f8087ffu;
@@ -875,11 +902,17 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
         npu_semaphore_release(lock, hart);
         return NPU_WIFI_RX_WORK_EMPTY;
     }
+    /* Startup/teardown can stop a bank outside the native fault path. */
+    uintptr_t ppe_glo = native_message == 0x7f8087ffu ? 0x1fb51e00u : 0x1fb50e00u;
+    if ((npu_mmio_read32(ppe_glo) & 1u) == 0u) {
+        native_unlock(pair_lock);
+        npu_semaphore_release(lock, hart);
+        return NPU_WIFI_RX_WORK_EMPTY;
+    }
     if (native_slot) {
         ++native_state->pairs[native_slot - 1u].inflight;
         native_state->buffers[buffer_id].pair = native_slot;
     }
-    native_unlock(pair_lock);
 #endif
 #if NPU_CT_SHORT_PAD
     /* Only the successful submitter owns this slot. Leave RXD, BA and host
@@ -932,6 +965,9 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
     index = (index + 1u) & (NPU_WIFI_TDMA_RING_SIZE - 1u);
     npu_mmio_write32(registers + 8u, index);
     wifi_rx_tdma_next[selector] = index;
+#if NPU_CT_NATIVE_PAIRS
+    native_unlock(pair_lock);
+#endif
     return NPU_WIFI_RX_WORK_DONE;
 }
 
@@ -1059,6 +1095,10 @@ static enum npu_wifi_rx_work_result wifi_rx_route_bridge(uint32_t selector,
         return wifi_rx_enqueue_host(selector, packet, 0u, 0u, 0, owner);
 #if NPU_CT_BRIDGE_GUARD && !NPU_CT_NATIVE_PAIRS
     if (!npu_ct_bridge_packet_supported(packet->address, packet->length, header_length))
+        return wifi_rx_enqueue_host(selector, packet, 0u, 0u, 0, owner);
+#endif
+#if NPU_CT_NATIVE_PAIRS
+    if (native_cpu_fallback)
         return wifi_rx_enqueue_host(selector, packet, 0u, 0u, 0, owner);
 #endif
     if (wifi_rx_tdma_base == 0u)
@@ -1821,6 +1861,11 @@ enum npu_wifi_rx_work_result npu_wifi_rx_drain_host(uint32_t selector)
     if (wifi_rx_rings[selector].count == 0u)
         return NPU_WIFI_RX_WORK_EMPTY;
 
+#if NPU_CT_NATIVE_PAIRS
+    /* A host RX chain must stay contiguous across a deferred fragment or release. */
+    if (native_cpu_fallback && wifi_rx_fragments[selector].remaining != 0u)
+        return NPU_WIFI_RX_WORK_RETRY;
+#endif
     struct npu_wifi_rx_work_ring *ring = &wifi_rx_direct[selector];
     uintptr_t slot = ring->base + ring->consumer * NPU_WIFI_RX_DIRECT_WORK_SIZE;
     uint32_t flags = npu_mmio_read8(slot + NPU_WIFI_RX_WORK_FLAGS);
@@ -1851,6 +1896,10 @@ enum npu_wifi_rx_work_result npu_wifi_rx_drain_host(uint32_t selector)
             ring->pending = NPU_WIFI_RX_WORK_DMA_STALLED;
             return ring->pending;
         }
+#if NPU_CT_NATIVE_PAIRS
+        if (native_cpu_fallback && status == NPU_WIFI_HOST_RX_BUSY)
+            return NPU_WIFI_RX_WORK_RETRY;
+#endif
         if (status == 0)
             wifi_stats_count(selector, NPU_WIFI_STATS_HOST);
         ring->pending = status == 0 ? NPU_WIFI_RX_WORK_DONE : NPU_WIFI_RX_WORK_DROPPED;
@@ -1909,6 +1958,11 @@ enum npu_wifi_rx_work_result npu_wifi_rx_drain_chain_host(uint32_t selector)
         return NPU_WIFI_RX_WORK_INVALID;
     if (wifi_rx_rings[selector].count == 0u)
         return NPU_WIFI_RX_WORK_EMPTY;
+    uint16_t host_retries = wifi_rx_error_retries;
+#if NPU_CT_NATIVE_PAIRS
+    if (native_cpu_fallback)
+        host_retries = 0u;
+#endif
     struct npu_wifi_rx_fragment_ring *ring = &wifi_rx_fragments[selector];
     struct npu_wifi_rx_work_ring *work = &ring->work;
     if (work->pending == NPU_WIFI_RX_WORK_DMA_STALLED)
@@ -1922,9 +1976,13 @@ enum npu_wifi_rx_work_result npu_wifi_rx_drain_chain_host(uint32_t selector)
         int ready = wifi_rx_validate_work_chain(work, count);
         if (ready <= 0)
             return ready == 0 ? NPU_WIFI_RX_WORK_EMPTY : NPU_WIFI_RX_WORK_INVALID;
-        int status = npu_wifi_host_rx_check_group_retries(selector, count, wifi_rx_error_retries);
+        int status = npu_wifi_host_rx_check_group_retries(selector, count, host_retries);
         if (status == NPU_WIFI_HOST_RX_DMA_TIMEOUT)
             return NPU_WIFI_RX_WORK_DMA_STALLED;
+#if NPU_CT_NATIVE_PAIRS
+        if (native_cpu_fallback && status == NPU_WIFI_HOST_RX_BUSY)
+            return NPU_WIFI_RX_WORK_RETRY;
+#endif
         ring->remaining = count;
         ring->dropped = status != 0;
     }
@@ -1944,11 +2002,15 @@ enum npu_wifi_rx_work_result npu_wifi_rx_drain_chain_host(uint32_t selector)
                     .length = npu_mmio_read16(slot + NPU_WIFI_RX_FRAGMENT_LENGTH),
                     .last = (flags & NPU_WIFI_RX_WORK_LAST) != 0u,
                 };
-                int status = npu_wifi_host_rx_submit_retries(selector, &fragment, wifi_rx_error_retries);
+                int status = npu_wifi_host_rx_submit_retries(selector, &fragment, host_retries);
                 if (status == NPU_WIFI_HOST_RX_DMA_TIMEOUT) {
                     work->pending = NPU_WIFI_RX_WORK_DMA_STALLED;
                     return work->pending;
                 }
+#if NPU_CT_NATIVE_PAIRS
+                if (native_cpu_fallback && status == NPU_WIFI_HOST_RX_BUSY)
+                    return NPU_WIFI_RX_WORK_RETRY;
+#endif
                 ring->dropped = status != 0;
             }
             work->pending = ring->dropped ? NPU_WIFI_RX_WORK_DROPPED : NPU_WIFI_RX_WORK_DONE;

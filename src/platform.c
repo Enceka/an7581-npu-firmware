@@ -1,6 +1,7 @@
 #include "npu_mailbox.h"
 #include "npu_platform.h"
 #include "npu_wifi_rx.h"
+#include "npu_fe_bridge.h"
 
 #define NPU_MAILBOX_BASE 0x1ec0c000u
 #define NPU_BRIDGE_RESET 0x1ec00f00u
@@ -25,7 +26,11 @@
 
 extern void (*npu_plic_handlers[NPU_PLIC_SOURCE_COUNT])(uint32_t);
 
+#if NPU_CT_FE_GENERIC
+static volatile uint32_t npu_timer_ticks;
+#else
 static uint32_t npu_timer_ticks;
+#endif
 static uint32_t npu_timer_control;
 
 static void npu_plic_enable_mask(uint32_t bank, uint32_t mask)
@@ -162,6 +167,12 @@ void npu_plic_hart_init(uint32_t hart_id)
 void npu_main(void)
 {
     uint32_t hart = npu_hart_id();
+#if NPU_CT_FE_GENERIC
+    if (hart == 7u) {
+        for (;;)
+            npu_fe_fallback_step(npu_timer_ticks);
+    }
+#endif
     if (hart == 1u || hart == 3u) {
         for (;;)
             npu_wifi_runtime_step(hart);

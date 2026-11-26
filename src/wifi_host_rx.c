@@ -95,8 +95,13 @@ static int host_rx_wait_slot(uint32_t base, uint32_t index, uintptr_t producer_r
         } else if ((npu_mmio_read32(base + index * HOST_RX_DESC_SIZE) & HOST_RX_DONE) == 0u) {
             return 0;
         }
-        if (remaining == 0u)
+        if (remaining == 0u) {
+#if NPU_CT_NATIVE_PAIRS
+            return NPU_WIFI_HOST_RX_BUSY;
+#else
             return -1;
+#endif
+        }
         --remaining;
     }
 }
@@ -115,8 +120,10 @@ int npu_wifi_host_rx_check_group_retries(uint32_t queue, uint32_t count, uint16_
     for (uint32_t offset = 0u; offset < count; ++offset) {
         uint32_t index = (producer + offset) % HOST_RX_RING_COUNT;
         uintptr_t slot = base + index * HOST_RX_DESC_SIZE;
-        if (host_rx_wait_slot(base, index, producer_register, producer, retries) != 0 ||
-            npu_mmio_read32(slot + HOST_RX_DESC_BUFFER) == 0u)
+        int status = host_rx_wait_slot(base, index, producer_register, producer, retries);
+        if (status != 0)
+            return status;
+        if (npu_mmio_read32(slot + HOST_RX_DESC_BUFFER) == 0u)
             return -1;
     }
     return 0;
@@ -142,12 +149,13 @@ int npu_wifi_host_rx_submit_retries(uint32_t queue, const struct npu_wifi_host_r
         return -1;
     uint32_t base = host_rx_base[queue];
     uintptr_t descriptor = base + producer * HOST_RX_DESC_SIZE;
-    if (host_rx_wait_slot(base, producer, producer_register, producer, retries) != 0)
-        return -1;
+    int status = host_rx_wait_slot(base, producer, producer_register, producer, retries);
+    if (status != 0)
+        return status;
 
     uint32_t copy_length = fragment->total_length <= HOST_RX_SINGLE_DMA_LENGTH ?
                            fragment->total_length : fragment->length;
-    int status = host_rx_copy(fragment->source, npu_mmio_read32(descriptor + HOST_RX_DESC_BUFFER),
+    status = host_rx_copy(fragment->source, npu_mmio_read32(descriptor + HOST_RX_DESC_BUFFER),
                               copy_length);
     if (status != 0)
         return status;

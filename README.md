@@ -2,7 +2,13 @@
 
 目标是用 C 和 RISC-V 汇编编写自己的 NPU 程序，生成可检查的目标文件、静态库、ELF、链接映射和反汇编；逐步补齐 AN7581 的启动与 host 协议，最终形成经实机验证的固件构建方案。
 
-当前 `build/lab.elf` 是原厂行为重建的离线基线：包含 8-hart 启动、trap/PLIC、UART、mailbox 请求/应答，以及 Connac2 RX、BA 重排、TDMA、host DMA 和运行调度。完整 Wi-Fi/PPE 控制面与 RAM 实机验收仍在阶段一。详见 [阶段一状态](docs/stock-baseline-status.md) 与 [实施方案](PLAN.md)。
+当前源码包含 8-hart 启动、trap/PLIC、UART、mailbox 请求/应答，以及 Connac2 RX、BA 重排、TDMA、host DMA 和运行调度。默认配置保留原厂兼容基线；显式启用的 native MAC pair / FE 配置已完成本版 RAM 数据面、生命周期与长稳验收。ABI、路由、当前版本与实测边界见 [native pair / FE](docs/native-pair-gate.md)，历史原厂对照见 [阶段一状态](docs/stock-baseline-status.md)。
+
+当前已验收版本为 `hostbusy1`，使用 ABI3 / caps63，NPU code SHA-256 为 `0c22adc3cdb81c9fc28831dfe55f5dcb10bbac8e5390e648022353237abedb11`（27,760 字节）。sticky CPU 回退遇到 host RX 满环时保留队首，等待主机回收后继续；分片链保持连续。实际 RV32 恢复、顺序和非 fallback 回归、满载无线故障切换及 660 秒 native 长稳均已通过。故障处理在停 PPE 前关闭无线 NPU 投递，并建立 CPU 回退路由；wlangate3 的 Host 继续允许故障切换完成后的站点重连。wlangate2 流中双向故障回退、wlangate3 的 100 Mbps 无线回退及 2.4/5 GHz 重连测试均已通过。
+
+hostbusy1 满载无线故障切换已通过：35 秒原连接切换后持续有流量，最低窗口 190.663 Mbps；四项后续软件转发、12 项管理探测和 LAN1 重开均通过。流中轻量快照与流后全表核验消除了停 PPE 后调试表项轮询造成的停顿。本版 LAN1→Mac Wi-Fi 的 660 秒复测达到 1262.203 Mbps，路由器整机 CPU 平均 3.767%；72,930,454 个 FE 包全部完成，fault/drop 和结束时 inflight 均为零。站点活跃时间同步 `rxactivity1` 的 active1/idle1 缓存检查已通过，长稳中最大 inactive 为 900 ms。早前 ipv4meta1 的输出停滞现场作为历史故障保留。
+
+历史 `ipv4meta1` 修复了 IPv6 UNB 表项被 IPv4 复用后的旧 metadata，已通过相同 hash/端口对照、128 次完整 SSH 连接、2,888 包 IPv4/IPv6 交付和双向各 90 秒转发。`fence1` 的 LAN1/WLAN 生命周期，以及 ipv4meta1 无线间 P4 的 730／561 Mbps、路由器 CPU 约 4–5% 等记录保留在 [native pair / FE](docs/native-pair-gate.md)。本地 `build/` 的 ABI1 产物属于历史缓存；wlangate3 基线构建记录位于工作区 `build/private-ram-trials/main-npu-final-build1/`；hostbusy1 代码、补丁与验证记录位于 `build/private-ram-trials/native-station-inactivity-review/host-busy-candidate/`。
 
 ## 构建
 
@@ -30,6 +36,8 @@ make stock-diff FW=npu_rv32.bin DATA=npu_data.bin
 
 `make ram-payload` 导出裸 RV32 代码、配套零值数据文件和带装载地址及 SHA-256 的 `build/ram-payload.json`。这是独立 RAM 验收用载荷；实验 FIT 和 CT243 的加载器要求见 [加载与地址契约](docs/firmware-contract.md#隔离-ram-实验载荷)。
 
+双向 LAN1/WLAN native 载荷显式使用 `CT_BRIDGE_GUARD=2 CT_SHORT_PAD=1 CT_TDMA_BANK=2 CT_NATIVE_PAIRS=1 CT_FE_GENERIC=1 CT_FE_NATIVE=1`；三个 native/FE 开关默认关闭。构建、ABI3 QUIESCE/ARM 和验收记录见 [native pair / FE](docs/native-pair-gate.md)。
+
 默认不把固件原件或工具链二进制放进 Git。可通过 `TOOLCHAIN=/absolute/path/usr` 或 `CROSS=/absolute/path/riscv64-unknown-elf-` 指定其它 GNU 工具链；此时版本和行为由使用者验证。更换工具链或编译选项后先 `make clean`。构建配置显式设置 `rv32imc_zicsr_zifencei`、`ilp32`，关闭 relaxation 和 small-data 假设，以免在运行约定未定前隐式依赖原厂 gp。交叉编译器名称中的 riscv64 不限制本项目生成 RV32 代码。
 
 ## 产物与入口
@@ -38,6 +46,8 @@ make stock-diff FW=npu_rv32.bin DATA=npu_data.bin
 |---|---|
 | `src/payload.c` | payload C 入口 |
 | `src/platform.c`、`src/uart.c`、`src/mailbox.c` | 原厂行为基线的 SoC、中断、UART、mailbox 和已还原 Wi-Fi 配置消息 |
+| `src/fe_bridge.c`、`include/npu_fe_bridge.h` | 可选 FE 单 owner 转发、短帧补齐、完成屏障与 watchdog |
+| `include/npu_native_pairs.h` | 可选 MAC pair 权限、endpoint epoch、ABI2/3 mailbox 与 FE ARM |
 | `src/instructions.S` | 汇编函数；以 `.insn` 重现标准 ADD 编码，并给出普通整数指令组合 |
 | `src/start.S` | 8-hart 实验启动、BSS 初始化、共享 release 和完整 GPR trap frame |
 | `link/lab.ld` | 假设型链接布局，按原厂观察给每个 hart 预留 16 KiB 栈；不允许初始化 `.data` |
