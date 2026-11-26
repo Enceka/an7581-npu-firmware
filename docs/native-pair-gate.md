@@ -693,3 +693,11 @@ path was 1,583 in the fastest of the three runs. The final FE sample showed
 7,945,718 submitted and completed, zero faults/drops/inflight and no
 full-FIFO batches. Wi-Fi HTTPS returned 200. Radio counters and raw runs:
 `ordinary-pipeline-idlepoll/{lan-p1,wlan-p1,board-samples,post-wlan-wan-check}`.
+
+The final same-boot routed control measured 1454.771 / 713.272 Mbit/s
+with bound IPv4 five-tuples and conntrack HW_OFFLOAD in both directions
+(`idlepoll-phone-nat-1795706514489196000`). After removing the temporary
+NAT table, generation 45 reported allowed=1, failed=0 and Wi-Fi HTTPS
+returned 200. The project accepts the direct bridge rates above for this
+stage. Three runs at 1650 Mbit/s remain a performance reference; PON and
+NPU data-plane integration can proceed at the measured endpoint rates.
