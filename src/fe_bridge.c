@@ -311,24 +311,50 @@ int npu_fe_fallback_policy(const struct npu_fe_owner *owner,
     return 1;
 }
 
-static void fe_record_fault(uint32_t reason, uint32_t tick)
+struct npu_fe_pipe_entry;
+static void fe_record_fault(uint32_t reason, uint32_t tick,
+                            const struct npu_fe_pipe_entry *head, uint32_t cmd, uint32_t pkt)
 {
     if (npu_fe_fault_latch.magic)
         return;
     npu_fe_fault_latch.version = 1u;
     npu_fe_fault_latch.reason = reason;
     npu_fe_fault_latch.tick = tick;
-    npu_fe_fault_latch.wait_start = fe_wait_start_tick;
-    npu_fe_fault_latch.owner_phase = fe_runtime_owner.phase;
-    npu_fe_fault_latch.packet = npu_fe_last_capture.packet;
-    npu_fe_fault_latch.frame_bytes = fe_runtime_owner.frame_bytes;
+#if NPU_CT_FE_PIPELINE
+    if (head) {
+        uint32_t commands = head->expected_packets && head->frame_bytes < 72u ? 2u : 1u;
+        npu_fe_fault_latch.wait_start = head->start_tick;
+        npu_fe_fault_latch.owner_phase = NPU_FE_LATCH_PIPE_WAIT;
+        npu_fe_fault_latch.packet = head->packet;
+        npu_fe_fault_latch.frame_bytes = head->frame_bytes;
+        npu_fe_fault_latch.expected_commands = commands;
+        npu_fe_fault_latch.expected_packets = head->expected_packets;
+        npu_fe_fault_latch.command_start = head->target_cmd - commands;
+        npu_fe_fault_latch.packet_start = head->target_pkt - head->expected_packets;
+        /* The submitted buffer may already be back in the hardware pool. */
+        for (uint32_t i = 0u; i < 8u; ++i)
+            npu_fe_fault_latch.descriptor[i] = 0u;
+    } else
+#else
+    (void)head;
+#endif
+    {
+        npu_fe_fault_latch.wait_start = fe_wait_start_tick;
+        npu_fe_fault_latch.owner_phase = fe_runtime_owner.phase;
+        npu_fe_fault_latch.packet = npu_fe_last_capture.packet;
+        npu_fe_fault_latch.frame_bytes = fe_runtime_owner.frame_bytes;
+        npu_fe_fault_latch.expected_commands = npu_fe_completion.commands;
+        npu_fe_fault_latch.expected_packets = npu_fe_completion.expected_packets;
+        npu_fe_fault_latch.command_start = npu_fe_completion.channel_command_start;
+        npu_fe_fault_latch.packet_start = npu_fe_completion.channel_packet_start;
+        cmd = npu_mmio_read32(CHANNEL_RXCMD_OUT);
+        pkt = npu_mmio_read32(CHANNEL_RXMBI_OUT);
+        for (uint32_t i = 0u; i < 8u; ++i)
+            npu_fe_fault_latch.descriptor[i] = fe_runtime_owner.tx_descriptor[i];
+    }
     npu_fe_fault_latch.rx_count = fe_runtime_owner.rx_count;
-    npu_fe_fault_latch.expected_commands = npu_fe_completion.commands;
-    npu_fe_fault_latch.expected_packets = npu_fe_completion.expected_packets;
-    npu_fe_fault_latch.command_start = npu_fe_completion.channel_command_start;
-    npu_fe_fault_latch.packet_start = npu_fe_completion.channel_packet_start;
-    npu_fe_fault_latch.channel_command = npu_mmio_read32(CHANNEL_RXCMD_OUT);
-    npu_fe_fault_latch.channel_packet = npu_mmio_read32(CHANNEL_RXMBI_OUT);
+    npu_fe_fault_latch.channel_command = cmd;
+    npu_fe_fault_latch.channel_packet = pkt;
     npu_fe_fault_latch.global_command = npu_mmio_read32(GLOBAL_RXCMD_OUT);
     npu_fe_fault_latch.global_packet = npu_mmio_read32(GLOBAL_RXMBI_OUT);
     npu_fe_fault_latch.bridge_status = npu_mmio_read32(BRIDGE_RX_STATUS);
@@ -342,20 +368,23 @@ static void fe_record_fault(uint32_t reason, uint32_t tick)
     npu_fe_fault_latch.pse8 = npu_mmio_read32(0x1fb50170u);
     npu_fe_fault_latch.ppe0_glo = npu_mmio_read32(0x1fb50e00u);
     npu_fe_fault_latch.ppe1_glo = npu_mmio_read32(0x1fb51e00u);
-    for (uint32_t i = 0u; i < 8u; ++i)
-        npu_fe_fault_latch.descriptor[i] = fe_runtime_owner.tx_descriptor[i];
     npu_io_fence();
     npu_fe_fault_latch.magic = 0x464c5431u;
     npu_io_fence();
 }
 
-static int fe_runtime_fault(uint32_t reason, uint32_t tick)
+static int fe_stop_on_fault(void)
 {
-    fe_record_fault(reason, tick);
     fe_runtime_owner.phase = NPU_FE_FAULT;
     ++npu_fe_completion.faults;
     npu_fe_control.stop_requested = 1u;
     return -1;
+}
+
+static int fe_runtime_fault(uint32_t reason, uint32_t tick)
+{
+    fe_record_fault(reason, tick, 0, 0u, 0u);
+    return fe_stop_on_fault();
 }
 
 #if NPU_CT_FE_PIPELINE
@@ -383,16 +412,19 @@ static int fe_pipe_reap(uint32_t ticks_10ms)
         /* Overrun check against total outstanding targets at tail. */
         uint32_t tail_rem_cmd = fe_pipe_cmd_cursor - cur_cmd;
         uint32_t tail_rem_pkt = fe_pipe_pkt_cursor - cur_pkt;
-        if (tail_rem_cmd > 0x80000000u)
-            return fe_runtime_fault(NPU_FE_FAULT_COMMAND_OVERRUN, ticks_10ms);
-        if (tail_rem_pkt > 0x80000000u)
-            return fe_runtime_fault(NPU_FE_FAULT_PACKET_OVERRUN, ticks_10ms);
+        uint32_t reason;
+        if (tail_rem_cmd > 0x80000000u) {
+            reason = NPU_FE_FAULT_COMMAND_OVERRUN;
+            goto fault;
+        }
+        if (tail_rem_pkt > 0x80000000u) {
+            reason = NPU_FE_FAULT_PACKET_OVERRUN;
+            goto fault;
+        }
         if (!cmd_done || !pkt_done) {
             if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS) {
-                fe_wait_start_tick = e->start_tick;
-                fe_runtime_owner.frame_bytes = e->frame_bytes;
-                return fe_runtime_fault(!cmd_done ? NPU_FE_FAULT_WAIT_COMMAND :
-                                        NPU_FE_FAULT_WAIT_PACKET, ticks_10ms);
+                reason = !cmd_done ? NPU_FE_FAULT_WAIT_COMMAND : NPU_FE_FAULT_WAIT_PACKET;
+                goto fault;
             }
             return 0;
         }
@@ -400,15 +432,19 @@ static int fe_pipe_reap(uint32_t ticks_10ms)
         if (npu_fe_pipeline_stats.depth == 1u &&
             fe_runtime_owner.phase == NPU_FE_EMPTY &&
             ((npu_mmio_read32(BRIDGE_RX_STATUS) >> 8u) & 255u) != 8u) {
-            if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS)
-                return fe_runtime_fault(NPU_FE_FAULT_WAIT_SLOTS, ticks_10ms);
+            if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS) {
+                reason = NPU_FE_FAULT_WAIT_SLOTS;
+                goto fault;
+            }
             return 0;
         }
 #if NPU_CT_FE_NATIVE
         if (e->native_pair) {
             if (npu_native_fe_complete_pair(e->native_pair)) {
-                if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS)
-                    return fe_runtime_fault(NPU_FE_FAULT_WAIT_NATIVE_LOCK, ticks_10ms);
+                if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS) {
+                    reason = NPU_FE_FAULT_WAIT_NATIVE_LOCK;
+                    goto fault;
+                }
                 return 0;
             }
             e->native_pair = 0u;
@@ -418,19 +454,25 @@ static int fe_pipe_reap(uint32_t ticks_10ms)
         if (e->auth_slot) {
             int auth_res = npu_fe_auth_complete_slot(e->auth_slot);
             if (auth_res == -11) {
-                if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS)
-                    return fe_runtime_fault(NPU_FE_FAULT_WAIT_NATIVE_LOCK, ticks_10ms);
+                if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS) {
+                    reason = NPU_FE_FAULT_WAIT_NATIVE_LOCK;
+                    goto fault;
+                }
                 return 0;
             }
-            if (auth_res)
-                return fe_runtime_fault(NPU_FE_FAULT_AUTH_COMPLETE, ticks_10ms);
+            if (auth_res) {
+                reason = NPU_FE_FAULT_AUTH_COMPLETE;
+                goto fault;
+            }
             e->auth_slot = 0u;
         }
 #endif
 #if NPU_CT_ETH_RETURN
         if (e->flags & 1u) {
-            if (npu_er_complete())
-                return fe_runtime_fault(NPU_FE_FAULT_AUTH_COMPLETE, ticks_10ms);
+            if (npu_er_complete()) {
+                reason = NPU_FE_FAULT_AUTH_COMPLETE;
+                goto fault;
+            }
             e->flags &= ~1u;
         }
 #endif
@@ -442,6 +484,10 @@ static int fe_pipe_reap(uint32_t ticks_10ms)
         npu_fe_pipeline_stats.head = (idx + 1u) & (NPU_FE_PIPE_DEPTH - 1u);
         --npu_fe_pipeline_stats.depth;
         npu_fe_completion.inflight = npu_fe_pipeline_stats.depth;
+        continue;
+fault:
+        fe_record_fault(reason, ticks_10ms, e, cur_cmd, cur_pkt);
+        return fe_stop_on_fault();
     }
     return 0;
 }

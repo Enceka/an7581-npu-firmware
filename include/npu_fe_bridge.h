@@ -76,6 +76,7 @@ extern volatile struct npu_fe_control npu_fe_control;
 
 /* The first fault publishes magic last, before
  * stop_requested lets host teardown change any engine state. */
+#define NPU_FE_LATCH_PIPE_WAIT (0x80000000u | NPU_FE_WAIT)
 enum npu_fe_fault_reason {
     NPU_FE_FAULT_OWNER = 1, NPU_FE_FAULT_POLICY, NPU_FE_FAULT_STEP,
     NPU_FE_FAULT_COMMAND_OVERRUN, NPU_FE_FAULT_PACKET_OVERRUN,

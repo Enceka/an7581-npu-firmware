@@ -19,6 +19,8 @@ from stock_mailbox_diff import FirmwarePair, COMMAND, FIXTURE
 from fe_generic_diff import Generic, frame
 from native_fe_diff import Wired, packet
 from native_pairs_diff import SMAC, DMAC
+from decode_fault_latch import decode
+from fe_fault_latch_diff import observe_fault, verify_publication
 
 DEFAULT_STOCK_FW = Path("/Volumes/Workspace/5585f/build/stage2/zip/root/userfs/npu_rv32.bin")
 DEFAULT_STOCK_DATA = Path("/Volumes/Workspace/5585f/build/stage2/zip/root/userfs/npu_data.bin")
@@ -242,6 +244,58 @@ def test_pipeline_handoff(pair):
     assert t.step() == (1 << 32) - 1 and t.control()[2] == 1 and not t.published
     assert t.word('npu_fe_fault_latch', 8) == 9  # WAIT_NATIVE_LOCK
     return {"sizes": [1514, 60], "native_refs_after_drain": 0, "lock_timeout_ticks": 100}
+
+
+def test_oldest_fault(pair):
+    cases = []
+    for reason in (4, 5, 6, 7, 8, 9):
+        t = PipelineHarness(pair)
+        t.arm()
+        assert t.command(1) == (0, 63)
+        t.tick = 0xfffffff0
+        cmd_start, pkt_start = t.counters[0x34c], t.counters[0x36c]
+        token, _ = t.inject(packet(4, tcp=True, size=60))
+        assert t.step() == 1
+        t.consume()
+        start = t.tick
+        assert t.step() == 1  # Short packet enters the pipeline on its PAD.
+        if reason != 6:
+            t.consume()
+        if reason != 8:
+            latest, _ = t.inject(packet(6, tcp=True, size=1514))
+            assert t.step() == 1 and t.pipe_stats()[2] == 2
+            assert t.word('npu_fe_last_capture', 4) == latest != token
+            if reason != 6:
+                t.consume()
+        if reason == 4:
+            t.counters[0x34c] += 1
+        if reason == 5:
+            for _ in range(3):
+                t.emit()
+        if reason in (8, 9):
+            t.emit()
+            if reason == 8:
+                t.slots = 7
+            else:
+                t.r.blocked_semaphores.add(27)
+        events, hooks = observe_fault(t, reason)
+        t.tick = (start + 100) % (1 << 32)
+        assert t.step() == (1 << 32) - 1
+        verify_publication(t, events, hooks)
+        raw = bytes(t.r.cpu.mem_read(pair.symbols['npu_fe_fault_latch'], 144))
+        snapshot = decode(raw)
+        assert snapshot['valid'] and snapshot['source'] == 'pipeline_head'
+        assert snapshot['packet'] == f'0x{token:08x}' and snapshot['frame_bytes'] == 60
+        assert snapshot['wait_start'] == start and snapshot['wait_ticks'] == 100
+        assert (snapshot['expected_commands'], snapshot['expected_packets']) == (2, 1)
+        assert (snapshot['command_start'], snapshot['packet_start']) == (cmd_start, pkt_start)
+        assert snapshot['channel_command_delta'] == (t.counters[0x34c] - cmd_start) % (1 << 32)
+        assert snapshot['channel_packet_delta'] == (t.counters[0x36c] - pkt_start) % (1 << 32)
+        assert snapshot['descriptor'] is None and raw[112:] == bytes(32)
+        assert t.step() == (1 << 32) - 1 and not t.accesses
+        assert bytes(t.r.cpu.mem_read(pair.symbols['npu_fe_fault_latch'], 144)) == raw
+        cases.append(reason)
+    return {"reasons": cases, "descriptor_saved": False}
 
 
 def test_pipeline_backpressure(pair):
@@ -508,6 +562,7 @@ def main():
         "pipeline_backpressure": res_pipe,
         "pipeline_watchdog_and_quiesce": res_wdog,
         "pipeline_handoff": test_pipeline_handoff(pair),
+        "oldest_fault": test_oldest_fault(pair),
     }
     if not args.native_only:
         out["pon_16bit_gem_isolation"] = test_pon_16bit_gem_isolation_and_er(pair)

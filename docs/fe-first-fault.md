@@ -23,6 +23,8 @@ published. Readers use the symbol and size exported by the matching ELF's
 | 7 | Packet emission wait timed out |
 | 8 | TX command slots wait timed out |
 | 9 | Native reference completion lock wait timed out |
+| 10 | Admission rejected |
+| 11 | Admission or Ethernet Return completion failed |
 
 The payload records the fault tick and wait-start tick, owner phase, last
 captured token and frame size, expected/channel/global completion counters,
@@ -30,6 +32,16 @@ bridge status/FSM/free pool and input counters, raw PSE4/PSE8 and PPE0/PPE1
 status, and the eight-word transmit descriptor. It reads fixed status
 registers only. Token validation may already mark a malformed owner FAULT;
 the snapshot is still published before the host stop request.
+
+For pipeline retirement faults, `owner_phase = 0x80000006` selects the
+oldest submitted entry. Its token, length, submit tick, expected commands and
+packets, and counter starts all describe that entry. Channel counters are the
+samples used by the failing check; their unsigned deltas can include younger
+commands. `rx_count` and bridge/global status describe the channel at fault
+time. The eight descriptor words are zero and the decoder reports `null`:
+the pipeline keeps no descriptor copy and its submitted token may have been
+recycled. This uses the same v1 layout and magic; older decoders can still
+read the tick, token and counters. Other owner phases keep their descriptor.
 
 The diagnostic record adds no mailbox operation or capability. Native ABI3
 remains 72 bytes; capabilities follow `abi3-contract.json` (currently 63).

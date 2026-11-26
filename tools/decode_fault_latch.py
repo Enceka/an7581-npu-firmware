@@ -10,7 +10,8 @@ names = ('magic version reason tick wait_start owner_phase packet frame_bytes rx
          'txmbi_in txcmd_in txcmd_out rxcmd_in pse4 pse8 ppe0_glo ppe1_glo').split()
 reasons = ['unused', 'owner_invalid', 'policy_invalid', 'owner_step_invalid',
            'command_overrun', 'packet_overrun', 'wait_command_timeout',
-           'wait_packet_timeout', 'wait_slots_timeout', 'wait_native_lock_timeout']
+           'wait_packet_timeout', 'wait_slots_timeout', 'wait_native_lock_timeout',
+           'auth_reject', 'auth_complete']
 
 def decode(raw):
     if len(raw) != 144:
@@ -20,7 +21,9 @@ def decode(raw):
     result['valid'] = result['magic'] == 0x464c5431 and result['version'] == 1
     reason = result['reason']
     result['reason_name'] = reasons[reason] if reason < len(reasons) else 'unknown'
-    result['descriptor'] = [f'0x{x:08x}' for x in words[28:]]
+    oldest = result['owner_phase'] == 0x80000006
+    result['source'] = 'pipeline_head' if oldest else 'owner'
+    result['descriptor'] = None if oldest else [f'0x{x:08x}' for x in words[28:]]
     result['wait_ticks'] = (result['tick'] - result['wait_start']) & 0xffffffff
     result['channel_command_delta'] = (result['channel_command'] - result['command_start']) & 0xffffffff
     result['channel_packet_delta'] = (result['channel_packet'] - result['packet_start']) & 0xffffffff
