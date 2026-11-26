@@ -334,6 +334,33 @@ static void npu_semaphore_release(uintptr_t status, uint32_t hart)
     npu_mmio_write32(status | 0x200u, hart << 8u);
 }
 
+/* Semaphore 27 protects channel 7 and native pair state across harts. */
+static uintptr_t native_lock(uint32_t *granted)
+{
+    uintptr_t lock = npu_semaphore_acquire(27u, npu_hart_id() & 0xffu, granted);
+    if (*granted)
+        npu_io_fence();
+    return lock;
+}
+
+static void native_unlock(uintptr_t lock)
+{
+    npu_io_fence();
+    npu_semaphore_release(lock, npu_hart_id() & 0xffu);
+}
+
+uintptr_t npu_tunnel_try_lock(void)
+{
+    uint32_t granted;
+    uintptr_t lock = native_lock(&granted);
+    return granted ? lock : 0u;
+}
+
+void npu_tunnel_unlock(uintptr_t lock)
+{
+    native_unlock(lock);
+}
+
 static uint32_t npu_sram_alloc(uint16_t id, uint32_t size)
 {
     uint32_t hart = npu_hart_id() & 0xffu;

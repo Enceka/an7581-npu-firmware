@@ -17,6 +17,8 @@ struct npu_tunnel_segment {
 };
 
 uint32_t npu_tunnel_table_alloc(void);
+uintptr_t npu_tunnel_try_lock(void);
+void npu_tunnel_unlock(uintptr_t lock);
 void npu_tunnel_init(void);
 int npu_tunnel_submit_segment(const struct npu_tunnel_segment *segment);
 int npu_tunnel_receive_step(void);

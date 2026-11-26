@@ -331,7 +331,7 @@ static int reassembly_first(uint32_t length, uint32_t packet)
     return old_packet ? release_or_retry(old_length, old_packet) : 0;
 }
 
-int npu_tunnel_receive_step(void)
+static int tunnel_receive_locked(void)
 {
     if (tunnel_submission.count != 0u)
         return submission_resume();
@@ -350,6 +350,16 @@ int npu_tunnel_receive_step(void)
     if (result >= 0)
         return result;
     return release_or_retry(length, packet);
+}
+
+int npu_tunnel_receive_step(void)
+{
+    uintptr_t lock = npu_tunnel_try_lock();
+    if (!lock)
+        return NPU_TUNNEL_RETRY;
+    int result = tunnel_receive_locked();
+    npu_tunnel_unlock(lock);
+    return result;
 }
 
 uint16_t npu_tunnel_dispatch(uint32_t parameter, uint16_t length)
@@ -402,8 +412,14 @@ uint16_t npu_tunnel_dispatch(uint32_t parameter, uint16_t length)
             npu_mmio_write32(BRIDGE_DIAG_CONTROL, 1u);
             return 1u;
         }
-        if (index == 2u)
-            return release_reassembly();
+        if (index == 2u) {
+            uintptr_t lock = npu_tunnel_try_lock();
+            if (!lock)
+                return 0u;
+            uint16_t result = release_reassembly();
+            npu_tunnel_unlock(lock);
+            return result;
+        }
         return index == 0u ? bridge_diagnostics() : index > 2u;
     case 7u:
         if (length < 12u)

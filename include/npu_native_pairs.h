@@ -9,7 +9,6 @@
 #error Native pairs require guard2, short padding and TDMA bank2 selection
 #endif
 
-#define NATIVE_LOCK 27u
 #define NATIVE_SLOTS 32u
 #if NPU_CT_FE_NATIVE
 #include "npu_fe_bridge.h"
@@ -69,18 +68,6 @@ static struct {
     uintptr_t done_base;
 } native_completion;
 
-static uintptr_t native_lock(uint32_t *granted)
-{
-    uintptr_t lock = npu_semaphore_acquire(NATIVE_LOCK, npu_hart_id() & 0xffu, granted);
-    if (*granted)
-        npu_io_fence();
-    return lock;
-}
-static void native_unlock(uintptr_t lock)
-{
-    npu_io_fence();
-    npu_semaphore_release(lock, npu_hart_id() & 0xffu);
-}
 static uint32_t native_endpoint_id(uint32_t selector, uint32_t wcid)
 {
     return selector == NATIVE_LAN1_SELECTOR ? NATIVE_LAN1_ENDPOINT : selector * 256u + wcid;

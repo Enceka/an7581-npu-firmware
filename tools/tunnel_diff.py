@@ -1,9 +1,86 @@
 import struct
+from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+
+SEMAPHORE = 0x1ec03000
+
+
+def tunnel_traces(pair, **options):
+    stock, rebuilt = pair.make(**options)
+    rebuilt.semaphore_indices += (27,)
+    return stock, rebuilt
+
+
+def flush_mailbox_trace(trace):
+    # Stock does not serialize selector 2. Check the exact added lock traffic.
+    request = SEMAPHORE + 0x180 + 27 * 4
+    status = SEMAPHORE + 27 * 4  # hart 0 mailbox
+    events = [('write', request, 0x40), ('read', status, 1 << 16), ('write', status + 0x200, 0)]
+    pos = trace.mmio.index(events[0])
+    assert trace.mmio[pos:pos+3] == events
+    return trace.mmio[:pos] + trace.mmio[pos+3:]
+
+
+def tunnel_lock_cases(pair, command):
+    """Run each opposing hart inside the other's bridge MMIO critical section."""
+    step = pair.symbols['npu_tunnel_receive_step']
+    flush = pair.symbols['npu_tunnel_dispatch']
+    pending = pair.symbols['reassembly_pending']
+    for holder_hart, contender_hart in ((7, 0), (0, 7)):
+        _, holder = tunnel_traces(pair, hart=holder_hart)
+        _, contender = tunnel_traces(pair, hart=contender_hart)
+        for trace in (holder, contender):
+            trace.cpu.mem_write(command, struct.pack('<4I', 6, 0, 2, 0))
+        def unexpected(*args):
+            raise AssertionError('contending hart accessed protected state')
+        for name, size in (('reassembly_pending', 24), ('tunnel_submission', 36), ('bridge_rx_count', 4)):
+            addr = pair.symbols[name]
+            contender.cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, unexpected,
+                                   begin=addr, end=addr+size-1)
+        contender.cpu.mmio_map(0x1ec12000, 0x1000, unexpected, None, unexpected, None)
+        status = SEMAPHORE + 27 * 4 + (holder_hart & 3) * 0x400
+        holder_read = ('read', status, 0x10000 | holder_hart << 8)
+        calls = []
+        def contend():
+            assert holder.mmio[-1] == holder_read  # grant still held; no unlock
+            contender.blocked_semaphores.add(27)
+            for _ in range(2):
+                before = len(contender.mmio)
+                if contender_hart == 0:
+                    assert contender.call(flush, command, 16) == 0
+                else:
+                    assert contender.call(step) == 1
+                assert contender.mmio[before:] == [
+                    ('write', SEMAPHORE + 0x180 + 27 * 4, contender_hart << 8 | 0x40),
+                    ('read', SEMAPHORE + (contender_hart & 3) * 0x400 + 27 * 4, 0)]
+            calls.append(1)
+        def read(cpu, offset, size, data):
+            if offset == 0xf0:
+                contend()
+                return 0x4000
+            assert offset == 0x6c
+            return 0x101
+        def write(cpu, offset, size, value, data):
+            if offset == 0x1e0:
+                assert value == 0x4000
+                contend()
+        holder.cpu.mmio_map(0x1ec12000, 0x1000, read, None, write, None)
+        if holder_hart == 7:
+            holder.cpu.mem_map(0x20004000, 0x1000)
+            holder.cpu.mem_write(0x20004000, struct.pack('<II', 1 << 27 | 14 << 20 | 128, 2 << 28))
+            holder.cpu.mem_write(0x20004000 + 52, struct.pack('>H', 0x2000))
+            assert holder.call(step) == 0
+            assert holder.cpu.mem_read(pending + 12, 12) == struct.pack('<III', 14, 160, 0x20004000)
+        else:
+            holder.cpu.mem_write(pending + 12, struct.pack('<III', 14, 160, 0x20004000))
+            assert holder.call(flush, command, 16) == 1
+            assert holder.cpu.mem_read(pending, 24) == bytes(24)
+        assert calls == [1] and holder.mmio[-1] == ('write', status + 0x200, holder_hart << 8)
+    return 4
 
 
 def following_fixture(pair, code, command, header_bytes, first_offset, following_offset,
                       first_payload, following_payload, encapsulation, ipv6=False):
-    stock, rebuilt = pair.make()
+    stock, rebuilt = tunnel_traces(pair)
     logs = ([], [])
     queues = ([], [])
     capacity = ([1] * 3, [1] * 3)
@@ -579,12 +656,12 @@ def tunnel_cases(pair, code, globals_base, command, sram):
 
 def tunnel_reassembly_cases(pair, code, globals_base, command):
     cases = 0
-    guards = 0
+    guards = tunnel_lock_cases(pair, command)
     for synchronous in (0, 1):
         for order in ((0,), (1,), (0, 1), (1, 0), (0, 0), (1, 1),
                       (0, 1, 0), (1, 0, 1), (0, 0, 1, 1), (0, 1, 0, 1)):
             for available in (0, 1, 255):
-                stock, rebuilt = pair.make(status=synchronous)
+                stock, rebuilt = tunnel_traces(pair, status=synchronous)
                 stock.cpu.mem_write(globals_base, pair.stock_data)
                 stock.word(globals_base + 0xc04, code + 0x27ee)
                 rebuilt.call(pair.symbols['npu_mailbox_init'])
@@ -699,7 +776,7 @@ def tunnel_reassembly_cases(pair, code, globals_base, command):
                     trace.mmio.clear()
                     log.clear()
                     trace.call(irq, 8, step_limit=30000)
-                assert stock.mmio == rebuilt.mmio
+                assert stock.mmio == flush_mailbox_trace(rebuilt)
                 assert logs[0] == logs[1]
                 assert [event for event in logs[0] if event[0] == 'write'] == expected_writes
                 assert stock.cpu.mem_read(globals_base + 0x3780, 24) == rebuilt.cpu.mem_read(
@@ -711,13 +788,13 @@ def tunnel_reassembly_cases(pair, code, globals_base, command):
                     trace.mmio.clear()
                     log.clear()
                     trace.call(irq, 8)
-                assert stock.mmio == rebuilt.mmio and not logs[0] and not logs[1]
+                assert stock.mmio == flush_mailbox_trace(rebuilt) and not logs[0] and not logs[1]
                 cases += 1
     for failure in ('empty', 'unaligned', 'outside', 'short_descriptor', 'overflow',
                     'short_ipv4', 'short_ipv6', 'wrong_type', 'no_protocol',
                     'ipv4_no_mf', 'ipv6_no_extension', 'ipv6_no_mf'):
         for available in (0, 1):
-            stock, rebuilt = pair.make()
+            stock, rebuilt = tunnel_traces(pair)
             logs = ([], [])
             packet = 0x20004000
             length = 160
@@ -803,7 +880,7 @@ def tunnel_reassembly_cases(pair, code, globals_base, command):
                 guards += 3
             guards += 1
     # One TX slot for two held families: clear only the accepted release.
-    _, rebuilt = pair.make()
+    _, rebuilt = tunnel_traces(pair)
     slot = [1]
     submitted = []
     def status(cpu, offset, size, data):
