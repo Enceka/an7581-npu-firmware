@@ -109,6 +109,17 @@ void npu_fe_buffer_full_fifo(struct npu_fe_owner *owner)
 }
 #endif
 
+static uint32_t fe_rx_ready(struct npu_fe_owner *owner)
+{
+#if NPU_CT_FE_PIPELINE
+    if (fe_rx_buffered)
+        return fe_rx_buffered;
+#endif
+    if (!owner->rx_count)
+        owner->rx_count = npu_mmio_read32(BRIDGE_RX_STATUS) & 0xffu;
+    return owner->rx_count;
+}
+
 int npu_fe_owner_take(struct npu_fe_owner *owner)
 {
     if (!owner || owner->phase == NPU_FE_FAULT)
@@ -117,6 +128,8 @@ int npu_fe_owner_take(struct npu_fe_owner *owner)
         return owner->phase == NPU_FE_HELD ? 2 : NPU_TUNNEL_RETRY;
     if (!fe_bridge_initialized)
         return NPU_TUNNEL_RETRY;
+    if (!fe_rx_ready(owner))
+        return 0;
     uint32_t packet;
 #if NPU_CT_FE_PIPELINE
     if (fe_rx_buffered) {
@@ -124,10 +137,6 @@ int npu_fe_owner_take(struct npu_fe_owner *owner)
     } else
 #endif
     {
-        if (owner->rx_count == 0u)
-            owner->rx_count = npu_mmio_read32(BRIDGE_RX_STATUS) & 0xffu;
-        if (owner->rx_count == 0u)
-            return 0;
         packet = npu_mmio_read32(BRIDGE_RX_FIFO) | PACKET_START;
         --owner->rx_count;
     }
@@ -697,6 +706,10 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
 #endif
         int result;
 #if NPU_CT_FE_NATIVE
+        /* Hart7 alone drains the FIFO. Poll its count before taking the
+         * shared WLAN pair lock; popping and stamping stay under the lock. */
+        if (!fe_rx_ready(&fe_runtime_owner))
+            return 0;
         result = npu_native_fe_take(&fe_runtime_owner);
 #else
         result = npu_fe_owner_take(&fe_runtime_owner);

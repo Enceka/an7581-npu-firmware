@@ -7,7 +7,7 @@ from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 from native_fe_diff import Wired, packet
-from stock_mailbox_diff import FirmwarePair
+from stock_mailbox_diff import FirmwarePair, SEMAPHORE
 
 
 class Backlog(Wired):
@@ -75,6 +75,34 @@ def run(pair):
     return {'outcome': 'drained', 'pops_before_first_rxmbi': 8, 'submitted': 9, 'completed': 9}
 
 
+def idle_pair_lock(pair):
+    t = Backlog(pair)
+    t.arm()
+    assert t.command(1) == (0, 63)
+    t.r.mmio.clear()
+    for _ in range(16):
+        assert t.step() == 0
+    assert not any(SEMAPHORE <= address < SEMAPHORE + 4096 for _, address, _ in t.r.mmio), 'idle semaphore traffic'
+    # The count is only a hint: replacing a pair between seeing the token
+    # and locking it must still quarantine the already queued frame.
+    payload = packet(4, tcp=True, size=128)
+    t.inject(payload)
+    t.r.blocked_semaphores.add(27)
+    assert t.step() == 1 and t.pops == 0
+    t.r.blocked_semaphores.clear()
+    assert t.command(1, slot=1, token=2, dwcid=4) == (0, 63)
+    for i in range(2):
+        if i:
+            t.inject(payload)
+        assert t.step() == 1
+        t.consume()
+        t.emit()
+        assert t.step() == 0
+    assert [struct.unpack_from('<I', data, 20)[0] >> 28 for data in t.outputs] == [8, 4]
+    assert t.pops == 2 and t.completion()[6:9] == (2, 2, 0)
+    return {'idle_polls': 16, 'idle_lock_accesses': 0, 'routes_after_put': [8, 4]}
+
+
 def saturated(pair, action='drain'):
     """Model RXMBI resuming only after hart7 makes space in the full RX FIFO."""
     t = Backlog(pair)
@@ -140,6 +168,8 @@ def main():
         if 'npu_ct_fe_auth_profile' not in pair.symbols:
             actions.extend(['put', 'quiesce'])
         result = {action: saturated(pair, action) for action in actions}
+        if 'put' in actions:
+            result['idle_pair_lock'] = idle_pair_lock(pair)
     else:
         result = run(pair)
     print(json.dumps(dict(elf_sha256=hashlib.sha256(args.elf.read_bytes()).hexdigest(), **result), indent=2))
