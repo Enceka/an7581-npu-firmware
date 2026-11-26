@@ -398,6 +398,18 @@ static int fe_runtime_fault(uint32_t reason, uint32_t tick)
 }
 
 #if NPU_CT_FE_PIPELINE
+static void fe_pipe_publish(uint32_t slot)
+{
+    npu_fe_pipeline_stats.tail = (slot + 1u) & (NPU_FE_PIPE_DEPTH - 1u);
+    ++npu_fe_pipeline_stats.depth;
+    if (npu_fe_pipeline_stats.depth > npu_fe_pipeline_stats.max_depth)
+        npu_fe_pipeline_stats.max_depth = npu_fe_pipeline_stats.depth;
+    ++npu_fe_pipeline_stats.pipelined_submits;
+    ++npu_fe_completion.submitted;
+    npu_io_fence();
+    npu_fe_completion.inflight = npu_fe_pipeline_stats.depth;
+}
+
 static void fe_pipe_sync_cursors(void)
 {
     if (!fe_pipe_cursors_synced) {
@@ -480,6 +492,16 @@ static int fe_pipe_reap(uint32_t ticks_10ms)
             e->flags &= ~1u;
         }
 #endif
+#if NPU_CT_FE_TUNNEL_FLUSH
+        uintptr_t flush_lock = (e->flags & 2u) ? npu_tunnel_try_lock() : 0u;
+        if ((e->flags & 2u) && !flush_lock) {
+            if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS) {
+                reason = NPU_FE_FAULT_WAIT_NATIVE_LOCK;
+                goto fault;
+            }
+            return 0;
+        }
+#endif
         npu_io_fence();
         ++npu_fe_completion.completed;
         if (!e->expected_packets)
@@ -488,6 +510,12 @@ static int fe_pipe_reap(uint32_t ticks_10ms)
         npu_fe_pipeline_stats.head = (idx + 1u) & (NPU_FE_PIPE_DEPTH - 1u);
         --npu_fe_pipeline_stats.depth;
         npu_fe_completion.inflight = npu_fe_pipeline_stats.depth;
+#if NPU_CT_FE_TUNNEL_FLUSH
+        if (flush_lock) {
+            npu_tunnel_flush_retire_locked();
+            npu_tunnel_unlock(flush_lock);
+        }
+#endif
         continue;
 fault:
         fe_record_fault(reason, ticks_10ms, e, cur_cmd, cur_pkt);
@@ -663,6 +691,22 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
 #endif
             return NPU_TUNNEL_RETRY;
         }
+#if NPU_CT_FE_TUNNEL_FLUSH
+        uint32_t packet, length;
+        if (npu_tunnel_flush_submit_one(&packet, &length)) {
+            uint32_t slot = npu_fe_pipeline_stats.tail;
+            struct npu_fe_pipe_entry *e = &fe_pipe[slot];
+            e->packet = packet;
+            e->frame_bytes = (uint16_t)(length - 32u);
+            e->start_tick = ticks_10ms;
+            e->target_cmd = ++fe_pipe_cmd_cursor;
+            e->target_pkt = fe_pipe_pkt_cursor;
+            e->expected_packets = e->native_pair = e->auth_slot = 0u;
+            e->flags = 2u;
+            fe_pipe_publish(slot);
+            return NPU_TUNNEL_RETRY;
+        }
+#endif
 #endif
         if (!npu_fe_control.enabled) {
             if (npu_fe_control.quiesced)
@@ -832,14 +876,7 @@ decision_done:
 #if NPU_CT_ETH_RETURN
         e->flags = npu_er_active() ? 1u : 0u;
 #endif
-        npu_fe_pipeline_stats.tail = (slot + 1u) & (NPU_FE_PIPE_DEPTH - 1u);
-        ++npu_fe_pipeline_stats.depth;
-        if (npu_fe_pipeline_stats.depth > npu_fe_pipeline_stats.max_depth)
-            npu_fe_pipeline_stats.max_depth = npu_fe_pipeline_stats.depth;
-        ++npu_fe_pipeline_stats.pipelined_submits;
-        ++npu_fe_completion.submitted;
-        npu_io_fence();
-        npu_fe_completion.inflight = npu_fe_pipeline_stats.depth;
+        fe_pipe_publish(slot);
         if (fe_pipe_reap(ticks_10ms) < 0)
             return -1;
         return npu_fe_pipeline_stats.depth ? NPU_TUNNEL_RETRY : 0;

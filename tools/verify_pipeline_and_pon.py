@@ -14,7 +14,7 @@ REPO_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 from elftools.elf.elffile import ELFFile
-from unicorn import UC_HOOK_MEM_WRITE
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE
 from stock_mailbox_diff import FirmwarePair, COMMAND, FIXTURE
 from fe_generic_diff import Generic, frame
 from native_fe_diff import Wired, packet
@@ -298,6 +298,80 @@ def test_oldest_fault(pair):
     return {"reasons": cases, "descriptor_saved": False}
 
 
+def test_selector2_pipeline(pair):
+    t = PipelineHarness(pair)
+    t.arm()
+    assert t.command(1) == (0, 63)
+    t.r.call(pair.symbols['npu_mailbox_init'])
+    t.r.hart = 7
+    pending = pair.symbols['reassembly_pending']
+    tokens = []
+    for ipv6 in (False, True):
+        token, _ = t.inject(packet(4, size=128))
+        t.rx.pop()  # Model a prefetched token passed by the external owner.
+        desc = (1 << (28 if ipv6 else 27)) | (14 << 20) | 128
+        t.r.cpu.mem_write(token, struct.pack('<II', desc, 2 << 28))
+        if ipv6:
+            t.r.cpu.mem_write(token + 46, bytes.fromhex('6000000000482c40'))
+            t.r.cpu.mem_write(token + 86, bytes.fromhex('11000001'))
+        else:
+            t.r.cpu.mem_write(token + 52, bytes.fromhex('2000'))
+        t.r.word(COMMAND, token)
+        assert t.r.call(pair.symbols['npu_tunnel_accept_token'], COMMAND) == 0
+        tokens.append(token)
+    def request():
+        before = len(t.published)
+        t.r.hart = 0
+        t.r.cpu.mem_write(COMMAND, struct.pack('<4I', 6, 0, 2, 0))
+        t.r.registers.update({0x30: COMMAND, 0x34: 16, 0x3c: 0x801})
+        t.r.call(pair.symbols['npu_mailbox_interrupt'], 8)
+        result = t.r.registers[0x3c]
+        t.r.hart = 7
+        assert len(t.published) == before and result & 3 == 3
+        return result >> 2 & 7
+    t.inject(packet(4, tcp=True, size=60))
+    assert t.step() == 1 and t.phase() == 3
+    t.consume()
+    assert request() == 0
+    assert t.step() == 1  # Publish PAD before the first release.
+    t.consume()
+    t.slots = 0
+    for _ in range(2):
+        assert t.step() == 0 and request() == 0
+        assert t.r.cpu.mem_read(pending + 20, 4) == struct.pack('<I', tokens[0])
+    t.slots = 1
+    assert t.step() == 1 and t.pipe_stats()[2] == 2
+    assert request() == 0 and t.step() == 0
+    t.consume()
+    assert t.step() == 1 and t.pipe_stats()[2] == 3
+    t.consume()
+    t.slots = 8
+    t.inject(packet(4, tcp=True, size=1514))
+    assert t.step() == 1
+    t.consume()
+    assert t.pipe_stats()[2] == 4 and request() == 0
+    assert [i >> 24 & 7 for _, _, i in t.published] == [0, 5, 2, 2, 0]
+    assert [p for p, _, i in t.published if (i >> 24 & 7) == 2] == tokens
+    assert bytes(t.r.cpu.mem_read(pending, 24)) == bytes(24)
+    t.emit()  # Oldest normal packet now has RXMBI; no RXMBI for either op2.
+    lock = pair.symbols['npu_tunnel_try_lock']
+    hook = t.r.cpu.hook_add(UC_HOOK_CODE, lambda *args: t.r.blocked_semaphores.add(27), begin=lock, end=lock)
+    assert t.step() == 0 and t.pipe_stats()[2] == 3
+    t.r.cpu.hook_del(hook)
+    t.r.blocked_semaphores.clear()
+    assert request() == 0
+    t.r.word(COMMAND, tokens[0])
+    assert t.r.call(pair.symbols['npu_tunnel_accept_token'], COMMAND) == 2
+    assert bytes(t.r.cpu.mem_read(COMMAND, 4)) == struct.pack('<I', tokens[0])
+    assert t.step() == 0 and t.pipe_stats()[2] == 1
+    assert request() == request() == 1
+    t.emit()
+    assert t.step() == 0 and t.pipe_stats()[2] == 0
+    assert t.completion()[6:8] == (4, 4) and t.completion()[10] == 2
+    assert all(t.releases[p] == 1 for p in tokens) and not t.owned and not t.accesses
+    return {'releases': 2, 'ordinary_frames': 2, 'hart0_doorbells': 0}
+
+
 def test_pipeline_backpressure(pair):
     """Prove 8-slot pipeline drains BRIDGE_RX_FIFO even while RXMBI lags behind,
     eliminating the WAIT_PACKET deadlock when PSE shared buffer pressure occurs."""
@@ -566,6 +640,8 @@ def main():
     }
     if not args.native_only:
         out["pon_16bit_gem_isolation"] = test_pon_16bit_gem_isolation_and_er(pair)
+    if 'npu_ct_fe_tunnel_flush_profile' in pair.symbols:
+        out['selector2_pipeline'] = test_selector2_pipeline(pair)
     if args.output is not None:
         args.output.write_text(json.dumps(out, indent=2) + "\n")
     print(json.dumps(out, indent=2))

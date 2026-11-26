@@ -31,6 +31,11 @@ static volatile struct {
     uint32_t packet;
 } reassembly_pending[2];
 static uint32_t bridge_rx_count;
+#if NPU_CT_FE_TUNNEL_FLUSH
+const uint32_t npu_ct_fe_tunnel_flush_profile = 1u;
+static volatile uint32_t flush_requested;
+static uint32_t flush_inflight;
+#endif
 struct reassembly_span {
     uint32_t packet;
     uint16_t length, offset;
@@ -364,7 +369,11 @@ enum npu_tunnel_handoff npu_tunnel_accept_tracked(struct npu_tunnel_token *token
     uintptr_t lock = npu_tunnel_try_lock();
     if (!lock)
         return NPU_TUNNEL_BUSY;
-    enum npu_tunnel_handoff result = tunnel_submission.count ? NPU_TUNNEL_BUSY : accept_token_locked(token, tail);
+    int busy = tunnel_submission.count != 0u;
+#if NPU_CT_FE_TUNNEL_FLUSH
+    busy |= flush_requested || flush_inflight;
+#endif
+    enum npu_tunnel_handoff result = busy ? NPU_TUNNEL_BUSY : accept_token_locked(token, tail);
     npu_tunnel_unlock(lock);
     return result;
 }
@@ -394,6 +403,53 @@ int npu_tunnel_flush_tracked(struct npu_channel7_target *tail)
     npu_tunnel_unlock(lock);
     return done;
 }
+
+#if NPU_CT_FE_TUNNEL_FLUSH
+static uint16_t request_fe_flush(void)
+{
+    uintptr_t lock = npu_tunnel_try_lock();
+    if (!lock) return 0;
+    uint16_t done = !tunnel_submission.count && !reassembly_pending[0].packet &&
+                    !reassembly_pending[1].packet && !flush_inflight;
+    /* A partially submitted fragment owns the doorbells until it resumes. */
+    if (!tunnel_submission.count && (reassembly_pending[0].packet || reassembly_pending[1].packet))
+        flush_requested = 1u;
+    npu_tunnel_unlock(lock);
+    return done;
+}
+
+/* Hart7 offers a free completion slot between packets, never between PAD commands. */
+int npu_tunnel_flush_submit_one(uint32_t *packet, uint32_t *length)
+{
+    if (!flush_requested) return 0;
+    uintptr_t lock = npu_tunnel_try_lock();
+    if (!lock) return 0;
+    int issued = 0;
+    if (!tunnel_submission.count) {
+        for (unsigned i = 2; i != 0; --i) {
+            unsigned slot = i - 1u;
+            if (!reassembly_pending[slot].packet) continue;
+            *packet = reassembly_pending[slot].packet;
+            *length = reassembly_pending[slot].length;
+            if (!bridge_release(*length, *packet)) {
+                reassembly_pending[slot].packet = 0u;
+                reassembly_pending[slot].length = reassembly_pending[slot].offset = 0u;
+                ++flush_inflight;
+                issued = 1;
+            }
+            break;
+        }
+    }
+    if (!reassembly_pending[0].packet && !reassembly_pending[1].packet) flush_requested = 0u;
+    npu_tunnel_unlock(lock);
+    return issued;
+}
+
+void npu_tunnel_flush_retire_locked(void)
+{
+    --flush_inflight;
+}
+#endif
 
 enum npu_channel7_status npu_tunnel_completion(const struct npu_channel7_target *head,
                                                const struct npu_channel7_target *tail)
@@ -477,7 +533,11 @@ uint16_t npu_tunnel_dispatch(uint32_t parameter, uint16_t length)
             return 1u;
         }
         if (index == 2u)
+#if NPU_CT_FE_TUNNEL_FLUSH
+            return request_fe_flush();
+#else
             return npu_tunnel_flush_tracked(0);
+#endif
         return index == 0u ? bridge_diagnostics() : index > 2u;
     case 7u:
         if (length < 12u)
