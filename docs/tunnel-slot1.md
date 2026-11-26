@@ -62,6 +62,8 @@ FE `REG_IP_FRAG_FP`（物理 `0x1fb52010`）读数为 `0x001600c3`。低半字�
 
 复测时先核对实板 boot ID、固件摘要和对应 ELF。用目标 AArch64 工具链编译 `tools/fe_fragment_observer.c`，将 `CAPTURE_OFFSET` 定为该 ELF 中 `npu_fe_last_capture` 相对 `0x3e903000` 的字节偏移（本版为 `0x478`）。在板上以 LAN1 源 IP 和手机目标 IP 为两个参数运行；窗口开始时输出 `ready force_port=...`。在 Mac 用 `ping -b en6 -S <源IP> -c 5 -i 0.4 -p 4e50554652414731 -s 2000 <目标IP>` 发送。工具只读映射，最多采样五秒，按地址、ICMP 和载荷标记筛选，输出连续发布且两次序号一致的快照。
 
+2026-11-27 在同一启动上额外发送三个 2000 字节 Echo，三个均收到回复，三个尾片均为 FE 类型 0。采样前后 QDMA0 的 ring 21 和 ring 22 容量各 32 项，CPU/DMA 索引均为 `31/2`。原厂 QDMA 收包函数按 ring 21/op1 和 ring 22/op2 分派，板测后续应在有匹配原厂隧道表和流表的场景中同步采样这些环、FE 描述符和接收端报文。原始数据见工作区 `build/stock-frag-route.ope0pO/{board.txt,ping.log,verified.json}`。
+
 ### 分段提交原语
 
 通道 7 的跟踪入口 `npu_tunnel_accept_tracked`、`npu_tunnel_resume_tracked`、`npu_tunnel_flush_tracked` 由同一所有者传入累计目标 `(RXCMD, RXMBI)`。每次成功写门铃才增加命令目标；队列满或锁忙时只保留之前已写入的部分。IPv4 两片为 `op0,op0`（2 条命令、1 个输出包）；IPv6 为 `op1,op0,op0`（3、1）：第一条保留首片供第二条使用，尾片在第三条消费。`op2` 归还缓冲区为（1、0）；保存首片尚无命令，为（0、0）。这两种重组没有 `op5`；普通 FE 短帧的 `op0,op5` 使用另一个保留的填充源。

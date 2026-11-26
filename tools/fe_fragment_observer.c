@@ -21,6 +21,15 @@ struct sample {
     uint32_t seq, frame, id, frag, iplen, desc[8];
 };
 
+static void report_rings(const volatile uint32_t *qdma, const char *phase)
+{
+    for (unsigned ring = 21; ring <= 22; ++ring) {
+        const volatile uint32_t *regs = qdma + (0xe00 + (ring - 16) * 0x20) / 4;
+        printf("%s ring=%u size=%u cpu=%u dma=%u\n", phase, ring,
+               regs[1] & 0xffffu, regs[2] & 0xffffu, regs[3] & 0xffffu);
+    }
+}
+
 int main(int argc, char **argv)
 {
     struct in_addr src, dst;
@@ -31,8 +40,9 @@ int main(int argc, char **argv)
     if (fd < 0) return 3;
     void *page = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0x1e903000);
     void *fe = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0x1fb52000);
+    void *qdma = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0x1fb54000);
     close(fd);
-    if (page == MAP_FAILED || fe == MAP_FAILED) return 4;
+    if (page == MAP_FAILED || fe == MAP_FAILED || qdma == MAP_FAILED) return 4;
     unsigned force_port = ((const volatile uint32_t *)fe)[0x10 / 4];
     munmap(fe, 4096);
     const volatile uint32_t *cap = (const volatile uint32_t *)page + CAPTURE_OFFSET / 4;
@@ -41,7 +51,9 @@ int main(int argc, char **argv)
     unsigned count = 0;
     uint32_t last = cap[0];
     if (clock_gettime(CLOCK_MONOTONIC, &start)) return 5;
-    printf("ready force_port=%08x\n", force_port); fflush(stdout);
+    printf("ready force_port=%08x\n", force_port);
+    report_rings(qdma, "before");
+    fflush(stdout);
     do {
         uint32_t seq = cap[0];
         if ((seq & 1) || last == seq) continue;
@@ -68,6 +80,8 @@ int main(int argc, char **argv)
         }
     } while (count < 64 && !clock_gettime(CLOCK_MONOTONIC, &now) &&
              now.tv_sec - start.tv_sec < 5);
+    report_rings(qdma, "after");
+    munmap(qdma, 4096);
     for (unsigned i = 0; i < count; ++i) {
         const struct sample *s = &records[i];
         printf("seq=%u frame=%u ipid=%04x frag=%04x iplen=%u desc=",
