@@ -1,3 +1,4 @@
+#include "npu_channel7.h"
 #include "npu_fe_bridge.h"
 #include "npu_eth_return.h"
 #include "npu_tunnel.h"
@@ -413,26 +414,20 @@ static int fe_pipe_reap(uint32_t ticks_10ms)
         struct npu_fe_pipe_entry *e = &fe_pipe[idx];
         uint32_t cur_cmd = npu_mmio_read32(CHANNEL_RXCMD_OUT);
         uint32_t cur_pkt = npu_mmio_read32(CHANNEL_RXMBI_OUT);
-        uint32_t rem_cmd = e->target_cmd - cur_cmd;
-        uint32_t rem_pkt = e->target_pkt - cur_pkt;
-        /* Signed-half wrap check: delta <= 0x80000000 means not yet reached unless 0. */
-        int cmd_done = (rem_cmd == 0u) || (rem_cmd > 0x80000000u);
-        int pkt_done = (rem_pkt == 0u) || (rem_pkt > 0x80000000u);
-        /* Overrun check against total outstanding targets at tail. */
-        uint32_t tail_rem_cmd = fe_pipe_cmd_cursor - cur_cmd;
-        uint32_t tail_rem_pkt = fe_pipe_pkt_cursor - cur_pkt;
+        enum npu_channel7_status state = npu_channel7_check(cur_cmd, cur_pkt,
+            e->target_cmd, e->target_pkt, fe_pipe_cmd_cursor, fe_pipe_pkt_cursor);
         uint32_t reason;
-        if (tail_rem_cmd > 0x80000000u) {
+        if (state == NPU_CH7_COMMAND_OVERRUN) {
             reason = NPU_FE_FAULT_COMMAND_OVERRUN;
             goto fault;
         }
-        if (tail_rem_pkt > 0x80000000u) {
+        if (state == NPU_CH7_PACKET_OVERRUN) {
             reason = NPU_FE_FAULT_PACKET_OVERRUN;
             goto fault;
         }
-        if (!cmd_done || !pkt_done) {
+        if (state != NPU_CH7_DONE) {
             if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS) {
-                reason = !cmd_done ? NPU_FE_FAULT_WAIT_COMMAND : NPU_FE_FAULT_WAIT_PACKET;
+                reason = state == NPU_CH7_WAIT_COMMAND ? NPU_FE_FAULT_WAIT_COMMAND : NPU_FE_FAULT_WAIT_PACKET;
                 goto fault;
             }
             return 0;

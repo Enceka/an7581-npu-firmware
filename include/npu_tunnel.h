@@ -2,6 +2,7 @@
 #define NPU_TUNNEL_H
 
 #include <stdint.h>
+#include "npu_channel7.h"
 
 #define NPU_TUNNEL_REGION_BYTES 0x13fffu
 #define NPU_TUNNEL_RETRY 1
@@ -33,6 +34,15 @@ int npu_tunnel_submit_segment(const struct npu_tunnel_segment *segment);
 /* Both TAKEN results clear token->packet. Neither API reads RX_FIFO. */
 enum npu_tunnel_handoff npu_tunnel_accept_token(struct npu_tunnel_token *token);
 int npu_tunnel_resume(void);
+/* A single owner seeds its ordered tail from channel counters. Each successful
+ * doorbell advances the tail, including partial submissions. Save the final
+ * tail as the entry target after TAKEN/resume completion. */
+enum npu_tunnel_handoff npu_tunnel_accept_tracked(struct npu_tunnel_token *token,
+                                                  struct npu_channel7_target *tail);
+int npu_tunnel_resume_tracked(struct npu_channel7_target *tail);
+int npu_tunnel_flush_tracked(struct npu_channel7_target *tail);
+enum npu_channel7_status npu_tunnel_completion(const struct npu_channel7_target *head,
+                                               const struct npu_channel7_target *tail);
 int npu_tunnel_receive_step(void);
 uint16_t npu_tunnel_dispatch(uint32_t parameter, uint16_t length);
 

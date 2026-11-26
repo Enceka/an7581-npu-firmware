@@ -141,7 +141,7 @@ int npu_tunnel_submit_segment(const struct npu_tunnel_segment *segment)
                          information, segment->patch);
 }
 
-static uint16_t release_reassembly(void)
+static uint16_t release_reassembly(struct npu_channel7_target *tail)
 {
     if (tunnel_submission.count != 0u)
         return 0u;
@@ -151,6 +151,7 @@ static uint16_t release_reassembly(void)
             continue;
         if (bridge_release(reassembly_pending[index].length, reassembly_pending[index].packet))
             return 0u;
+        if (tail) ++tail->commands;
         reassembly_pending[index].packet = 0u;
         reassembly_pending[index].length = 0u;
         reassembly_pending[index].offset = 0u;
@@ -163,13 +164,14 @@ static uint16_t network_half(uint16_t value)
     return (uint16_t)(value << 8u | value >> 8u);
 }
 
-static int submission_resume(void)
+static int submission_resume(struct npu_channel7_target *tail)
 {
     /* One span is a release; two or three spans form a complete packet. */
     if (tunnel_submission.count == 1u) {
         struct reassembly_span *span = &tunnel_submission.segments[0];
         if (bridge_release(span->length, span->packet))
             return NPU_TUNNEL_RETRY;
+        if (tail) ++tail->commands;
         *span = (struct reassembly_span){0};
         tunnel_submission.count = 0u;
         return 0;
@@ -186,6 +188,10 @@ static int submission_resume(void)
         };
         if (npu_tunnel_submit_segment(&segment) != 0)
             return NPU_TUNNEL_RETRY;
+        if (tail) {
+            ++tail->commands;
+            if (segment.last) ++tail->packets;
+        }
         if (i == 0u) {
             uint32_t family = tunnel_submission.count == 2u ? 1u : 0u;
             reassembly_pending[family].packet = 0u;
@@ -200,11 +206,11 @@ static int submission_resume(void)
     return 0;
 }
 
-static int release_or_retry(uint32_t length, uint32_t packet)
+static int queue_release(uint32_t length, uint32_t packet)
 {
     tunnel_submission.segments[0] = (struct reassembly_span){packet, (uint16_t)length, 0u};
     tunnel_submission.count = 1u;
-    return submission_resume();
+    return 0;
 }
 
 static int ipv4_following(uint32_t length, uint32_t packet, uint32_t offset)
@@ -246,7 +252,7 @@ static int ipv4_following(uint32_t length, uint32_t packet, uint32_t offset)
     npu_mmio_write16(first_header + 2u, network_half((uint16_t)(total + payload)));
     tunnel_submission.next = 0u;
     tunnel_submission.count = 2u;
-    return submission_resume();
+    return 0;
 }
 
 static int ipv6_following(uint32_t length, uint32_t packet, uint32_t offset)
@@ -288,7 +294,7 @@ static int ipv6_following(uint32_t length, uint32_t packet, uint32_t offset)
     npu_mmio_write16(first_header + 4u, network_half((uint16_t)(seg1_len + seg2_len)));
     tunnel_submission.next = 0u;
     tunnel_submission.count = 3u;
-    return submission_resume();
+    return 0;
 }
 
 static int reassembly_first(uint32_t length, uint32_t packet)
@@ -332,10 +338,11 @@ static int reassembly_first(uint32_t length, uint32_t packet)
     reassembly_pending[index].packet = packet;
     reassembly_pending[index].length = length;
     reassembly_pending[index].offset = offset;
-    return old_packet ? release_or_retry(old_length, old_packet) : 0;
+    return old_packet ? queue_release(old_length, old_packet) : 0;
 }
 
-static enum npu_tunnel_handoff accept_token_locked(struct npu_tunnel_token *token)
+static enum npu_tunnel_handoff accept_token_locked(struct npu_tunnel_token *token,
+                                                   struct npu_channel7_target *tail)
 {
     uint32_t packet = token->packet;
     if ((packet & 3u) != 0u || packet < PACKET_START || packet > PACKET_END - 32u)
@@ -344,45 +351,69 @@ static enum npu_tunnel_handoff accept_token_locked(struct npu_tunnel_token *toke
     if (length > PACKET_END - packet)
         return NPU_TUNNEL_INVALID_TOKEN;
     token->packet = 0u;
-    int result = reassembly_first(length, packet);
-    if (result < 0)
-        result = release_or_retry(length, packet);
-    return result ? NPU_TUNNEL_TAKEN_PENDING : NPU_TUNNEL_TAKEN;
+    if (reassembly_first(length, packet) < 0)
+        queue_release(length, packet);
+    return tunnel_submission.count && submission_resume(tail) ? NPU_TUNNEL_TAKEN_PENDING : NPU_TUNNEL_TAKEN;
 }
 
-enum npu_tunnel_handoff npu_tunnel_accept_token(struct npu_tunnel_token *token)
+enum npu_tunnel_handoff npu_tunnel_accept_tracked(struct npu_tunnel_token *token,
+                                                  struct npu_channel7_target *tail)
 {
     if (!token)
         return NPU_TUNNEL_INVALID_TOKEN;
     uintptr_t lock = npu_tunnel_try_lock();
     if (!lock)
         return NPU_TUNNEL_BUSY;
-    enum npu_tunnel_handoff result = tunnel_submission.count ? NPU_TUNNEL_BUSY : accept_token_locked(token);
+    enum npu_tunnel_handoff result = tunnel_submission.count ? NPU_TUNNEL_BUSY : accept_token_locked(token, tail);
     npu_tunnel_unlock(lock);
     return result;
 }
 
-int npu_tunnel_resume(void)
+enum npu_tunnel_handoff npu_tunnel_accept_token(struct npu_tunnel_token *token)
+{
+    return npu_tunnel_accept_tracked(token, 0);
+}
+
+int npu_tunnel_resume_tracked(struct npu_channel7_target *tail)
 {
     uintptr_t lock = npu_tunnel_try_lock();
     if (!lock)
         return NPU_TUNNEL_RETRY;
-    int result = tunnel_submission.count ? submission_resume() : 0;
+    int result = tunnel_submission.count ? submission_resume(tail) : 0;
     npu_tunnel_unlock(lock);
     return result;
+}
+
+int npu_tunnel_resume(void) { return npu_tunnel_resume_tracked(0); }
+
+int npu_tunnel_flush_tracked(struct npu_channel7_target *tail)
+{
+    uintptr_t lock = npu_tunnel_try_lock();
+    if (!lock) return 0;
+    int done = release_reassembly(tail);
+    npu_tunnel_unlock(lock);
+    return done;
+}
+
+enum npu_channel7_status npu_tunnel_completion(const struct npu_channel7_target *head,
+                                               const struct npu_channel7_target *tail)
+{
+    uint32_t cmd = npu_mmio_read32(0x1ec1234cu);
+    uint32_t pkt = npu_mmio_read32(0x1ec1236cu);
+    return npu_channel7_check(cmd, pkt, head->commands, head->packets, tail->commands, tail->packets);
 }
 
 static int tunnel_receive_locked(void)
 {
     if (tunnel_submission.count != 0u)
-        return submission_resume();
+        return submission_resume(0);
     if (bridge_rx_count == 0u)
         bridge_rx_count = npu_mmio_read32(BRIDGE_RX_STATUS) & 0xffu;
     if (bridge_rx_count == 0u)
         return -1;
     struct npu_tunnel_token token = {npu_mmio_read32(BRIDGE_RX_FIFO) | PACKET_START};
     --bridge_rx_count;
-    return accept_token_locked(&token);
+    return accept_token_locked(&token, 0);
 }
 
 int npu_tunnel_receive_step(void)
@@ -445,14 +476,8 @@ uint16_t npu_tunnel_dispatch(uint32_t parameter, uint16_t length)
             npu_mmio_write32(BRIDGE_DIAG_CONTROL, 1u);
             return 1u;
         }
-        if (index == 2u) {
-            uintptr_t lock = npu_tunnel_try_lock();
-            if (!lock)
-                return 0u;
-            uint16_t result = release_reassembly();
-            npu_tunnel_unlock(lock);
-            return result;
-        }
+        if (index == 2u)
+            return npu_tunnel_flush_tracked(0);
         return index == 0u ? bridge_diagnostics() : index > 2u;
     case 7u:
         if (length < 12u)

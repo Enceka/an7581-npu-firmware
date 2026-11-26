@@ -85,8 +85,11 @@ def following_fixture(pair, code, command, header_bytes, first_offset, following
     queues = ([], [])
     capacity = ([1] * 3, [1] * 3)
     receiving = [False, False]
+    rebuilt.channel7_counts = {0x34c: 0xfffffffe, 0x36c: (1 << 32) - 1}
 
     def read(cpu, offset, size, index):
+        if index == 1 and offset in rebuilt.channel7_counts:
+            return rebuilt.channel7_counts[offset]
         assert size == 4 and offset in (0x6c, 0xf0)
         if offset == 0xf0:
             assert queues[index]
@@ -201,6 +204,67 @@ def tunnel_prefetched_cases(pair, code, command):
         assert rebuilt.call(take, command + 4) == 0 and rebuilt.cpu.mem_read(command + 4, 4) == bytes(4)
         assert logs[1][-1] == ('write', 0x1ec121e0, 4, extra & 0x1fffffff)
         assert not any(e[1] == 0x1ec120f0 for e in logs[1]) and queues[1] == [0xbeef]
+    return 2
+
+
+def tunnel_completion_cases(pair, code, command):
+    accept, resume, flush, poll = (pair.symbols['npu_tunnel_' + s] for s in
+                                   ('accept_tracked', 'resume_tracked', 'flush_tracked', 'completion'))
+    head, tail = command + 8, command + 16
+    mask = (1 << 32) - 1
+    for ipv6 in (False, True):
+        _, r, logs, queues, capacity, receiving, packets, _ = following_fixture(
+            pair, code, command, 48 if ipv6 else 20, 14, 14, 96, 72, 0x86dd if ipv6 else 0x0800,
+            ipv6=ipv6, prefetched=True)
+        counts = r.channel7_counts
+        start_cmd, start_pkt = counts.values()
+        r.cpu.mem_write(tail, struct.pack('<2I', start_cmd, start_pkt))
+        r.word(command, queues[1].pop() | 0x20000000)
+        receiving[1] = False
+        capacity[1][:] = [0]
+        assert r.call(accept, command, tail) == 1
+        ncmd = 3 if ipv6 else 2
+        for index in range(ncmd):
+            before = bytes(r.cpu.mem_read(tail, 8))
+            assert r.call(resume, tail) == 1 and bytes(r.cpu.mem_read(tail, 8)) == before
+            capacity[1][:] = [1, 0]
+            last = index + 1 == ncmd
+            assert r.call(resume, tail) == int(not last)
+            target = bytes(r.cpu.mem_read(tail, 8))
+            assert struct.unpack('<2I', target) == ((start_cmd + index + 1) & mask, (start_pkt + last) & mask)
+            assert r.call(poll, tail, tail) == 1  # one command issued, not yet consumed
+            counts[0x34c] = (counts[0x34c] + 1) & mask
+            assert r.call(poll, tail, tail) == (2 if last else 0)
+        # Packet retirement also requires that the final segment was submitted.
+        r.cpu.mem_write(head, target)
+        counts[0x36c] = (counts[0x36c] + 1) & mask
+        assert r.call(poll, head, tail) == 0
+        # An independent op2 advances only RXCMD; the older target stays done.
+        extra = packets[1] + 0x1000
+        r.cpu.mem_write(extra, struct.pack('<II', 128, 0))
+        r.word(command, extra)
+        capacity[1][:] = [1]
+        assert r.call(accept, command, tail) == 0 and r.call(poll, head, tail) == 0
+        assert r.call(poll, tail, tail) == 1
+        counts[0x34c] += 1
+        assert r.call(poll, tail, tail) == 0
+        # The same is true of a partial selector-2 flush; credit each accepted op2 only once.
+        r.cpu.mem_write(pair.symbols['reassembly_pending'], struct.pack('<6I', 14, 128, extra, 14, 128, extra+256))
+        before = struct.unpack('<2I', r.cpu.mem_read(tail, 8))
+        capacity[1][:] = [1, 0]
+        assert r.call(flush, tail) == 0 and r.call(flush, tail) == 0
+        assert struct.unpack('<2I', r.cpu.mem_read(tail, 8)) == (before[0]+1, before[1])
+        capacity[1][:] = [1]
+        assert r.call(flush, tail) == 1 and r.call(flush, tail) == 1
+        counts[0x34c] += 2
+        assert r.call(poll, tail, tail) == 0
+        counts[0x34c] += 1
+        assert r.call(poll, tail, tail) == 3
+        counts[0x34c] -= 1
+        counts[0x36c] += 1
+        assert r.call(poll, tail, tail) == 4
+        ops = [e[3] >> 24 & 7 for e in logs[1] if e[0] == 'write' and e[1] == 0x1ec121e8]
+        assert ops == ([1, 0, 0] if ipv6 else [0, 0]) + [2, 2, 2]
     return 2
 
 
@@ -713,6 +777,7 @@ def tunnel_cases(pair, code, globals_base, command, sram):
 def tunnel_reassembly_cases(pair, code, globals_base, command):
     cases = 0
     guards = tunnel_lock_cases(pair, command) + tunnel_prefetched_cases(pair, code, command)
+    guards += tunnel_completion_cases(pair, code, command)
     for synchronous in (0, 1):
         for order in ((0,), (1,), (0, 1), (1, 0), (0, 0), (1, 1),
                       (0, 1, 0), (1, 0, 1), (0, 0, 1, 1), (0, 1, 0, 1)):
