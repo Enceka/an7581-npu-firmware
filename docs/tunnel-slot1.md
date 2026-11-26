@@ -72,6 +72,10 @@ FE `REG_IP_FRAG_FP`（物理 `0x1fb52010`）读数为 `0x001600c3`。低半字�
 
 在开发机运行 `cc -std=c11 -Wall -Wextra -Werror tests/fe_service_marker_test.c -o /tmp/fe-service-marker-test && /tmp/fe-service-marker-test` 可验证同五元组标记关联、不同 VLAN 层数、旧批次、截短、分片及不一致长度的过滤。
 
+观察器报告 `ready` 后，在相应入口的发送端运行 `python3 tools/fe_service_probe.py 7b2a605c 192.0.2.1 198.51.100.2 1 4 7`。替换为实际配置在该端点的源地址和可达单播目的地址。默认 UDP 源/目的端口为 49580/49581。知道业务归属的是端点或 OLT 配置；发送器只记录 socket 已发出的五元组、批次和包号。使用相同 IP/端口的隔离端点，分别分配不重复的包号；另一入口可用 `2 5 8`，对照组可用 `3 6 9`，每次观察窗口保存其对应的发送清单。
+
+普通 RAM FIT（NPU `76ed9c88…`）的 `xpon_mac` 在 DT 中关闭。当前可在已配置的 LAN1→NPU 路径上收上述标记作采集正对照，并检查实际 `desc[6] & 31`；LAN1 的 24 单列。主机 `__airoha_enable_gdm2_loopback` 把 GDM2 直接转发到 GDM3/4 并关闭该口 IFC，且与 PON 设备互斥，普通以太网回送须单列。要采业务样本，需有能送至 FE FIFO 的 GDM2 入口、独立配置的两个已知业务和一个无效映射。优先选合法范围内仅高位不同的业务；抓取三组相同五元组的数据，同时记录光侧输入、FE 八字及 CPU/丢弃计数。无效包若在 FIFO 前被拦截，只记录丢弃位置和计数；FE32 的无效编码仍待带独立无效标志的实物样本。
+
 ### 分段提交原语
 
 通道 7 的跟踪入口 `npu_tunnel_accept_tracked`、`npu_tunnel_resume_tracked`、`npu_tunnel_flush_tracked` 由同一所有者传入累计目标 `(RXCMD, RXMBI)`。每次成功写门铃才增加命令目标；队列满或锁忙时只保留之前已写入的部分。IPv4 两片为 `op0,op0`（2 条命令、1 个输出包）；IPv6 为 `op1,op0,op0`（3、1）：第一条保留首片供第二条使用，尾片在第三条消费。`op2` 归还缓冲区为（1、0）；保存首片尚无命令，为（0、0）。这两种重组没有 `op5`；普通 FE 短帧的 `op0,op5` 使用另一个保留的填充源。
