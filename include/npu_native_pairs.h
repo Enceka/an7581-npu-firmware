@@ -445,17 +445,23 @@ static inline uint32_t native_ctz32(uint32_t mask)
 }
 static void native_read_macs(uintptr_t ethernet, uint32_t *d0, uint32_t *d1, uint32_t *s0, uint32_t *s1)
 {
-    if ((ethernet & 1u) == 0u) {
-        uint32_t h0 = npu_mmio_read16(ethernet);
-        uint32_t h1 = npu_mmio_read16(ethernet + 2u);
-        uint32_t h2 = npu_mmio_read16(ethernet + 4u);
-        uint32_t h3 = npu_mmio_read16(ethernet + 6u);
-        uint32_t h4 = npu_mmio_read16(ethernet + 8u);
-        uint32_t h5 = npu_mmio_read16(ethernet + 10u);
-        *d0 = h0 | (h1 << 16u);
-        *d1 = h2;
-        *s0 = h3 | (h4 << 16u);
-        *s1 = h5;
+    if ((ethernet & 3u) == 0u) {
+        uint32_t first = npu_mmio_read32(ethernet);
+        uint32_t middle = npu_mmio_read32(ethernet + 4u);
+        uint32_t last = npu_mmio_read32(ethernet + 8u);
+        *d0 = first;
+        *d1 = middle & 0xffffu;
+        *s0 = (middle >> 16u) | (last << 16u);
+        *s1 = last >> 16u;
+    } else if ((ethernet & 1u) == 0u) {
+        uint32_t first = npu_mmio_read16(ethernet);
+        uint32_t dst = npu_mmio_read32(ethernet + 2u);
+        uint32_t src = npu_mmio_read32(ethernet + 6u);
+        uint32_t last = npu_mmio_read16(ethernet + 10u);
+        *d0 = first | (dst << 16u);
+        *d1 = dst >> 16u;
+        *s0 = src;
+        *s1 = last;
     } else {
         uint32_t b0 = npu_mmio_read8(ethernet);
         uint32_t b1 = npu_mmio_read8(ethernet + 1u);

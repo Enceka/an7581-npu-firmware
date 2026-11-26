@@ -6,7 +6,7 @@ import json
 import struct
 from pathlib import Path
 from elftools.elf.elffile import ELFFile
-from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 from unicorn.riscv_const import UC_RISCV_REG_A0, UC_RISCV_REG_PC
 from stock_mailbox_diff import FirmwarePair, COMMAND, FIXTURE, HOST_RX_SOURCE, TDMA, TDMA_DONE, STOP
 
@@ -219,8 +219,29 @@ class Native:
         return packets
 
 
+def check_mac_loads(test):
+    r = test.r
+    out = [FIXTURE + 128 + i * 4 for i in range(4)]
+    macs = bytes.fromhex('bad01728495a36e8d9c4a572')
+    expected = tuple(int.from_bytes(macs[a:b], 'little') for a, b in ((0,4), (4,6), (6,10), (10,12)))
+    for align, widths in enumerate(([4,4,4], [1]*12, [2,4,4,2], [1]*12)):
+        ptr = FIXTURE + 32 + align
+        r.cpu.mem_write(ptr, macs)
+        reads = []
+        hook = r.cpu.hook_add(UC_HOOK_MEM_READ, lambda _, kind, addr, width, val, ctx: reads.append((addr, width)),
+                              begin=FIXTURE, end=FIXTURE + 127)
+        try:
+            r.call(test.pair.symbols['native_read_macs'], ptr, *out)
+        finally:
+            r.cpu.hook_del(hook)
+        assert reads == [(ptr + sum(widths[:i]), w) for i, w in enumerate(widths)], (align, reads)
+        assert tuple(test.word(p) for p in out) == expected
+
+
 def run(pair):
     test = Native(pair)
+    check_mac_loads(test)
+    test.checks.append('MAC lookup reads exactly 12 bytes at all four packet alignments')
     packet = test.take()
     assert test.submit(packet)[0] == 0
     test.release(packet)
