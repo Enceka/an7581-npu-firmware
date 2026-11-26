@@ -79,7 +79,7 @@ def tunnel_lock_cases(pair, command):
 
 
 def following_fixture(pair, code, command, header_bytes, first_offset, following_offset,
-                      first_payload, following_payload, encapsulation, ipv6=False):
+                      first_payload, following_payload, encapsulation, ipv6=False, prefetched=False):
     stock, rebuilt = tunnel_traces(pair)
     logs = ([], [])
     queues = ([], [])
@@ -135,6 +135,15 @@ def following_fixture(pair, code, command, header_bytes, first_offset, following
         if trace is stock:
             assert trace.call(code + 0x396, 7, command + 0x400, command + 0x404) == 0
             assert trace.call(code + 0x896, 7, lengths[0], packets[0]) == 0
+        elif prefetched:
+            trace.word(command, queues[index].pop(0) | 0x20000000)
+            trace.blocked_semaphores.add(27)
+            take = pair.symbols['npu_tunnel_accept_token']
+            assert trace.call(take, command) == 2
+            assert trace.cpu.mem_read(command, 4) == struct.pack('<I', packets[0])
+            trace.blocked_semaphores.clear()
+            assert trace.call(take, command) == 0 and trace.cpu.mem_read(command, 4) == bytes(4)
+            assert not logs[index]
         else:
             assert trace.call(pair.symbols['npu_tunnel_receive_step']) == 0
         logs[index].clear()
@@ -149,6 +158,50 @@ def stock_following(code, command, stock, length, packet):
     if result == 0xffffffff:
         return stock.call(code + 0x648, 7, length, packet)
     return result
+
+
+def tunnel_prefetched_cases(pair, code, command):
+    take, resume = (pair.symbols[n] for n in ('npu_tunnel_accept_token', 'npu_tunnel_resume'))
+    for ipv6 in (False, True):
+        stock, rebuilt, logs, queues, capacity, receiving, packets, lengths = following_fixture(
+            pair, code, command, 48 if ipv6 else 20, 14, 14, 96, 72,
+            0x86dd if ipv6 else 0x0800, ipv6=ipv6, prefetched=True)
+        assert stock_following(code, command, stock, lengths[1], packets[1]) == 0
+        expected = [e for e in logs[0] if e[0] == 'write']
+        rebuilt.word(command, queues[1].pop(0) | 0x20000000)
+        queues[1].append(0xbeef)  # The new entry stays with the external FIFO owner.
+        receiving[1] = False
+        capacity[1][:] = [0]
+        assert rebuilt.call(take, command) == 1 and rebuilt.cpu.mem_read(command, 4) == bytes(4)
+        extra = packets[1] + 0x1000
+        rebuilt.word(command + 4, extra)
+        rebuilt.cpu.mem_write(extra, struct.pack('<II', 128, 0))  # non-fragment to release
+        untouched = bytes(rebuilt.cpu.mem_read(extra, 160))
+        n = len(expected) // 7
+        assert n == (3 if ipv6 else 2)
+        for segment in range(n):
+            for _ in range(2):
+                before = len(logs[1])
+                assert rebuilt.call(take, command + 4) == 2 and len(logs[1]) == before
+                assert rebuilt.cpu.mem_read(command + 4, 4) == struct.pack('<I', extra)
+                assert rebuilt.cpu.mem_read(extra, 160) == untouched
+                assert rebuilt.call(resume) == 1
+            capacity[1][:] = [1, 0]
+            assert rebuilt.call(resume) == int(segment + 1 < n)
+            assert [e for e in logs[1] if e[0] == 'write'] == expected[:(segment + 1) * 7]
+        assert rebuilt.cpu.mem_read(packets[0], lengths[0]) == stock.cpu.mem_read(packets[0], lengths[0])
+        assert rebuilt.cpu.mem_read(pair.symbols['reassembly_pending'], 24) == bytes(24)
+        assert rebuilt.call(resume) == 0
+        # A consumed handle or an invalid address cannot be submitted or cleared again.
+        for addr in (0, 0x20004003, 0x40000000):
+            rebuilt.word(command, addr)
+            assert rebuilt.call(take, command) == (1 << 32) - 1
+            assert rebuilt.cpu.mem_read(command, 4) == struct.pack('<I', addr)
+        capacity[1][:] = [1]
+        assert rebuilt.call(take, command + 4) == 0 and rebuilt.cpu.mem_read(command + 4, 4) == bytes(4)
+        assert logs[1][-1] == ('write', 0x1ec121e0, 4, extra & 0x1fffffff)
+        assert not any(e[1] == 0x1ec120f0 for e in logs[1]) and queues[1] == [0xbeef]
+    return 2
 
 
 def tunnel_ipv4_following_cases(pair, code, globals_base, command):
@@ -659,7 +712,7 @@ def tunnel_cases(pair, code, globals_base, command, sram):
 
 def tunnel_reassembly_cases(pair, code, globals_base, command):
     cases = 0
-    guards = tunnel_lock_cases(pair, command)
+    guards = tunnel_lock_cases(pair, command) + tunnel_prefetched_cases(pair, code, command)
     for synchronous in (0, 1):
         for order in ((0,), (1,), (0, 1), (1, 0), (0, 0), (1, 1),
                       (0, 1, 0), (1, 0, 1), (0, 0, 1, 1), (0, 1, 0, 1)):

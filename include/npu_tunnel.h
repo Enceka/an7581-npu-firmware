@@ -16,11 +16,23 @@ struct npu_tunnel_segment {
     uint32_t patch[4];
 };
 
+/* A popped, CPU-window packet address. Only the owner may offer this token. */
+struct npu_tunnel_token { uint32_t packet; };
+enum npu_tunnel_handoff {
+    NPU_TUNNEL_INVALID_TOKEN = -1, /* Caller retains the token. */
+    NPU_TUNNEL_TAKEN = 0,
+    NPU_TUNNEL_TAKEN_PENDING = 1, /* Resume the submission, not the token. */
+    NPU_TUNNEL_BUSY = 2            /* Caller retains the token. */
+};
+
 uint32_t npu_tunnel_table_alloc(void);
 uintptr_t npu_tunnel_try_lock(void);
 void npu_tunnel_unlock(uintptr_t lock);
 void npu_tunnel_init(void);
 int npu_tunnel_submit_segment(const struct npu_tunnel_segment *segment);
+/* Both TAKEN results clear token->packet. Neither API reads RX_FIFO. */
+enum npu_tunnel_handoff npu_tunnel_accept_token(struct npu_tunnel_token *token);
+int npu_tunnel_resume(void);
 int npu_tunnel_receive_step(void);
 uint16_t npu_tunnel_dispatch(uint32_t parameter, uint16_t length);
 

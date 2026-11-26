@@ -335,6 +335,43 @@ static int reassembly_first(uint32_t length, uint32_t packet)
     return old_packet ? release_or_retry(old_length, old_packet) : 0;
 }
 
+static enum npu_tunnel_handoff accept_token_locked(struct npu_tunnel_token *token)
+{
+    uint32_t packet = token->packet;
+    if ((packet & 3u) != 0u || packet < PACKET_START || packet > PACKET_END - 32u)
+        return NPU_TUNNEL_INVALID_TOKEN;
+    uint32_t length = (npu_mmio_read32(packet) & 0xffffu) + 32u;
+    if (length > PACKET_END - packet)
+        return NPU_TUNNEL_INVALID_TOKEN;
+    token->packet = 0u;
+    int result = reassembly_first(length, packet);
+    if (result < 0)
+        result = release_or_retry(length, packet);
+    return result ? NPU_TUNNEL_TAKEN_PENDING : NPU_TUNNEL_TAKEN;
+}
+
+enum npu_tunnel_handoff npu_tunnel_accept_token(struct npu_tunnel_token *token)
+{
+    if (!token)
+        return NPU_TUNNEL_INVALID_TOKEN;
+    uintptr_t lock = npu_tunnel_try_lock();
+    if (!lock)
+        return NPU_TUNNEL_BUSY;
+    enum npu_tunnel_handoff result = tunnel_submission.count ? NPU_TUNNEL_BUSY : accept_token_locked(token);
+    npu_tunnel_unlock(lock);
+    return result;
+}
+
+int npu_tunnel_resume(void)
+{
+    uintptr_t lock = npu_tunnel_try_lock();
+    if (!lock)
+        return NPU_TUNNEL_RETRY;
+    int result = tunnel_submission.count ? submission_resume() : 0;
+    npu_tunnel_unlock(lock);
+    return result;
+}
+
 static int tunnel_receive_locked(void)
 {
     if (tunnel_submission.count != 0u)
@@ -343,17 +380,9 @@ static int tunnel_receive_locked(void)
         bridge_rx_count = npu_mmio_read32(BRIDGE_RX_STATUS) & 0xffu;
     if (bridge_rx_count == 0u)
         return -1;
-    uint32_t packet = npu_mmio_read32(BRIDGE_RX_FIFO) | PACKET_START;
+    struct npu_tunnel_token token = {npu_mmio_read32(BRIDGE_RX_FIFO) | PACKET_START};
     --bridge_rx_count;
-    if ((packet & 3u) != 0u || packet < PACKET_START || packet > PACKET_END - 32u)
-        return -1;
-    uint32_t length = (npu_mmio_read32(packet) & 0xffffu) + 32u;
-    if (length > PACKET_END - packet)
-        return -1;
-    int result = reassembly_first(length, packet);
-    if (result >= 0)
-        return result;
-    return release_or_retry(length, packet);
+    return accept_token_locked(&token);
 }
 
 int npu_tunnel_receive_step(void)

@@ -46,7 +46,7 @@ Linux host mailbox 可将 `0x8xxxxxxx` 等真实 DMA 地址写入参数寄存器
 
 当前运行入口为 `_start → npu_payload_entry → npu_main`。启用 `CT_FE_GENERIC=1` 时，hart7 只调度 `npu_fe_fallback_step`；关闭时进入 `wfi`。`make hart7-boot-test` 在上述两种配置下分别验证真实 ELF 的通道归属。启用 FE 的用例使用无授权规则的配置（`CT_FE_AUTH=0`），从复位执行至通道初始化，投递一个 60 字节 IPv4 帧，检查一次 FIFO 读取、op0/op5 顺序、补齐字节及完成计数。时钟和桥寄存器由 Unicorn 测试模型提供。
 
-隧道接收步骤目前用于独立回归。将分片接入 FE 运行配置时，须从现有 FIFO 所有者接收已取出的 token，并协调池引用和完成计数；不能把另一个读取同一 FIFO 的循环并入 hart7。
+隧道接收步骤目前用于独立回归。已有 FIFO 所有者可以将已取出的 CPU 窗口包地址放入 `struct npu_tunnel_token`，在不持有信号量 27 时调用 `npu_tunnel_accept_token()`。`TAKEN` 和 `TAKEN_PENDING` 均将地址清零：前者已处理本次提交（首片可留待重组），后者要求用 `npu_tunnel_resume()` 继续提交。`BUSY` 保留调用方 token；先用 `resume()` 推进旧提交，再重试交付。`INVALID_TOKEN` 原样保留错误地址供调用方处置。交付和恢复都不会读取 FIFO；同一 token 在同一时刻仅归一个调用方所有。接入 hart7 前仍须协调 FE 的逐包引用和完成计数。
 
 `npu_tunnel_receive_step()` 使用原厂 hart7 接收链 `0x0396 → 0x0896 → 0x1a6e` 的通道 7 地址。缓存 `0x1ec1206c` 低八位接收可用数；非空时从 `0x1ec120f0` 读取包指针并合入 `0x20000000`，由描述符低 16 位得到载荷长度，再加 32 字节描述符。重建版检查四字节对齐、完整描述符及整个包所在的 `0x20000000..0x3fffffff` 窗口。
 
