@@ -17,6 +17,7 @@ def main():
     p.add_argument('--pin', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--port', type=int, default=5202)
+    p.add_argument('--streams', type=int, choices=(1, 4), default=1)
     p.add_argument('--omit', type=int, choices=range(11), default=0)
     p.add_argument('--rounds', type=int, choices=range(1, 4), default=3)
     a = p.parse_args()
@@ -53,7 +54,7 @@ def main():
             if snapshot(label + '-before') != generation:
                 raise SystemExit('native policy generation changed')
             cmd = ['iperf3', '-4', '-c', str(a.peer), '-p', str(a.port), '-B', str(a.source),
-                   '--bind-dev', a.interface, '-P', '1', '-t', '20', '-O', str(a.omit),
+                   '--bind-dev', a.interface, '-P', str(a.streams), '-t', '20', '-O', str(a.omit),
                    '--connect-timeout', '4000', '-J'] + (['-R'] if mode == 'reverse' else [])
             with (a.out / (label + '.json')).open('w') as out, (a.out / (label + '.err')).open('w') as err:
                 with subprocess.Popen(cmd, stdout=out, stderr=err) as proc:
@@ -71,10 +72,12 @@ def main():
             data = json.loads((a.out / (label + '.json')).read_text())
             start, end = data['start'], data['end']
             receiver = end['sum_received']
-            if not 19 <= receiver['seconds'] <= 22 or start['connected'][0]['local_host'] != str(a.source):
+            if (not 19 <= receiver['seconds'] <= 22 or len(start['connected']) != a.streams or
+                    any(c['local_host'] != str(a.source) for c in start['connected'])):
                 raise SystemExit(f'{label}: incomplete interval or incorrect source')
             row = dict(case=label, mbps=round(receiver['bits_per_second'] / 1e6, 3),
-                       seconds=receiver['seconds'], omit=a.omit, retransmits=end['sum_sent'].get('retransmits'))
+                       seconds=receiver['seconds'], streams=a.streams, omit=a.omit,
+                       retransmits=end['sum_sent'].get('retransmits'))
             rows.append(row)
             (a.out / 'result.json').write_text(json.dumps(rows, indent=2) + '\n')
             print(row, flush=True)
