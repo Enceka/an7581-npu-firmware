@@ -181,7 +181,7 @@ void npu_er_service(void)
 #if NPU_CT_FE_PON_AUTH
     uint32_t service = 0u;
     if (er_config.sport == ER_PON)
-        service = ER_SERVICE_VALID | ((er_request.raw[4] >> 14u) & 0xffffu);
+        service = er_pon_service(er_request.raw[4]);
     npu_mmio_write32(slot + 20u, service);
 #else
     npu_mmio_write32(slot + 20u, 0u);

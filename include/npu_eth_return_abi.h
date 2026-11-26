@@ -63,6 +63,12 @@ static inline int er_prefix_valid(const er_u32 raw[8], er_u32 bytes, er_u32 spor
     return bytes >= 14u && bytes <= 1518u && (raw[0] & 0xffffu) == bytes &&
            raw[2] == 7u && (raw[5] >> 28u) == 6u && (raw[6] & 31u) == sport;
 }
+/* The experimental PON producer encodes its saved FE word4, not a VLAN
+ * ID. ER_SERVICE_VALID is an ER publication flag, not a silicon RX flag. */
+static inline er_u32 er_pon_service(er_u32 word4)
+{
+    return ER_SERVICE_VALID | ((word4 >> 14u) & 0xffffu);
+}
 /* Called only after DONE acquire/dma_rmb and a stable descriptor snapshot. */
 static inline int er_descriptor_valid(const struct er_config *c, const er_u32 d[16],
                                       er_u32 sequence)
@@ -72,7 +78,7 @@ static inline int er_descriptor_valid(const struct er_config *c, const er_u32 d[
         d[1] != c->epoch || d[2] != sequence || d[3] != c->sport ||
         d[4] != c->generation || d[6] != er_payload_dma(c, sequence) || d[7] ||
         !er_prefix_valid(d + 8, bytes, c->sport)) return 0;
-    return c->sport == ER_LAN1 ? !d[5] :
-           (d[5] & 0xffff0000u) == ER_SERVICE_VALID;
+    return d[ER_D_SERVICE] == (c->sport == ER_PON ?
+           er_pon_service(d[ER_D_PREFIX + 4]) : 0u);
 }
 #endif

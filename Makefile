@@ -189,6 +189,8 @@ fe-fault-latch-test: all
 host-test: | build
 	$(HOST_CC) -DNPU_HOST_TEST -Iinclude -std=c11 -O2 -Wall -Wextra -Werror tests/stock_protocol_test.c src/mailbox.c src/wifi_host_rx.c src/tunnel.c src/uart.c -o build/stock_protocol_test
 	build/stock_protocol_test
+	$(HOST_CC) -Iinclude -std=c11 -O2 -Wall -Wextra -Werror tests/eth_return_service_test.c -o build/eth_return_service_test
+	build/eth_return_service_test
 
 ct-guard-test: | build
 	$(HOST_CC) -DNPU_HOST_TEST -DNPU_CT_BRIDGE_GUARD=$(CT_BRIDGE_GUARD) -Iinclude -std=c11 -O2 -Wall -Wextra -Werror tests/ct_guard_test.c -o build/ct_guard_test
