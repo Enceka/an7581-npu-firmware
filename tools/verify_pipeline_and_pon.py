@@ -508,6 +508,40 @@ def test_pipeline_watchdog_and_quiesce(pair):
     return {"quiesce_blocked_until_drain": True, "watchdog_reason": latch[2], "wrap_tick_tested": True}
 
 
+def test_gate_return_port(pair):
+    checked = 0
+    for bound, other in ((2, 24), (24, 2)):
+        for ports in ((), (bound,), (other,), (bound, other), (other, bound)):
+            t = PipelineHarness(pair)
+            assert t.command(5, epoch=1, generation=1) == (-11, 63)
+            for _ in range(4):
+                t.step()
+            assert t.command(5, epoch=1, generation=1) == (0, 63)
+            # The ring epoch advances independently of the rule table epoch.
+            t.er_init_ring(epoch=3, generation=1, sport=bound)
+            assert t.send_er(1, 3, 1, bound)[0] == 0
+            for op in (1, 2):
+                assert t.send_gate(op, 1, 1)[0] == 0
+            assert t.send_auth(1, 1, 1)[0] == 0
+            for i, port in enumerate(ports):
+                rule = build_auth_rule(1, i + 1, i, 4 if port == 2 else 1, port,
+                                       65535 if port == 2 else 0, 1, SMAC, DMAC,
+                                       bytes([10, 0, 0, 1]), bytes([10, 0, 0, 2]),
+                                       1234 + i, 443)
+                assert t.send_auth(2, 1, 1, rule)[0] == 0
+            assert t.send_auth(3, 1, 1)[0] == 0
+            assert t.command(6, epoch=1, generation=1) == (-11, 63)
+            t.step()
+            assert t.command(6, epoch=1, generation=1) == (0, 63)
+            allowed = other not in ports
+            for _ in range(2):
+                status, reply = t.send_gate(3, 1, 1, open_mask=1)
+                assert status == (0 if allowed else -116), (bound, ports, status)
+                assert reply[12:16] == (int(not allowed), int(allowed), int(not allowed), 0)
+            checked += 1
+    return {"port_configurations": checked}
+
+
 def test_pon_16bit_gem_isolation_and_er(pair):
     """Verify GDM2 (sport=2) + 16-bit GEM/LLID authorization, cross-GEM isolation,
     and Ethernet Return tagging with ER_SERVICE_VALID | gem."""
@@ -640,6 +674,7 @@ def main():
     }
     if not args.native_only:
         out["pon_16bit_gem_isolation"] = test_pon_16bit_gem_isolation_and_er(pair)
+        out["gate_return_port"] = test_gate_return_port(pair)
     if 'npu_ct_fe_tunnel_flush_profile' in pair.symbols:
         out['selector2_pipeline'] = test_selector2_pipeline(pair)
     if args.output is not None:

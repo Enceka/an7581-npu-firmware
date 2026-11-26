@@ -31,6 +31,17 @@ static int gate_drained(const uint32_t raw[GATE_WORDS])
         !raw[GM_FE_INFLIGHT] && raw[GM_ER_STATE]==ER_IDLE && !raw[GM_ER_QUEUED] &&
         raw[GM_DMA_IDLE] && !raw[GM_AUTH_INFLIGHT];
 }
+#if NPU_CT_FE_PON_AUTH
+static int gate_return_port_matches(uint32_t sport)
+{
+    if (sport!=ER_LAN1 && sport!=ER_PON) return 0;
+    /* Every admitted ingress must have a host return path on a rule miss.
+     * OPEN holds semaphore27 and the armed rule table is immutable. */
+    for (uint32_t i=0;i<fe_auth_state->count;++i)
+        if (fe_auth_state->rules[i].raw[6]!=sport) return 0;
+    return 1;
+}
+#endif
 static uint32_t gate_mailbox(uint32_t function,uint32_t address,uint32_t length,uint32_t *result)
 {
     (void)result;
@@ -78,7 +89,7 @@ static uint32_t gate_mailbox(uint32_t function,uint32_t address,uint32_t length,
             raw[GM_AUTH_GENERATION]!=generation || raw[GM_ER_FLAGS]!=3 ||
             er.generation!=generation ||
 #if NPU_CT_FE_PON_AUTH
-            (er.sport!=ER_LAN1 && er.sport!=ER_PON)) status=-116;
+            !gate_return_port_matches(er.sport)) status=-116;
 #else
             er.sport!=ER_LAN1) status=-116;
 #endif
