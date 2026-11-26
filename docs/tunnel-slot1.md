@@ -44,6 +44,10 @@ Linux host mailbox 可将 `0x8xxxxxxx` 等真实 DMA 地址写入参数寄存器
 
 ### FIFO 首片与释放链路
 
+当前运行入口为 `_start → npu_payload_entry → npu_main`。启用 `CT_FE_GENERIC=1` 时，hart7 只调度 `npu_fe_fallback_step`；关闭时进入 `wfi`。`make hart7-boot-test` 在上述两种配置下分别验证真实 ELF 的通道归属。启用 FE 的用例使用无授权规则的配置（`CT_FE_AUTH=0`），从复位执行至通道初始化，投递一个 60 字节 IPv4 帧，检查一次 FIFO 读取、op0/op5 顺序、补齐字节及完成计数。时钟和桥寄存器由 Unicorn 测试模型提供。
+
+隧道接收步骤目前用于独立回归。将分片接入 FE 运行配置时，须从现有 FIFO 所有者接收已取出的 token，并协调池引用和完成计数；不能把另一个读取同一 FIFO 的循环并入 hart7。
+
 `npu_tunnel_receive_step()` 使用原厂 hart7 接收链 `0x0396 → 0x0896 → 0x1a6e` 的通道 7 地址。缓存 `0x1ec1206c` 低八位接收可用数；非空时从 `0x1ec120f0` 读取包指针并合入 `0x20000000`，由描述符低 16 位得到载荷长度，再加 32 字节描述符。重建版检查四字节对齐、完整描述符及整个包所在的 `0x20000000..0x3fffffff` 窗口。
 
 类型 2 描述符的 word0 bit 27 选择 IPv4、bit 28 选择 IPv6，bits 26:20 提供 L3 偏移。首片解析器检查对应完整头部：IPv4 写描述符 `0x2270`、保存 MF 置位的包并清除 MF；IPv6 写 `0x0270`、要求 next-header 44 和 fragment M 位，保存包并将 IPv6 next-header 替换为分片扩展头中的 next-header。同协议的新首片进入该协议的记录槽，旧包由释放命令归还。解析失败且包地址、长度均在窗口内时，当前包走同一释放路径。队列满时提交游标保留待归还的包，接收步骤返回 `NPU_TUNNEL_RETRY`；下一步优先重试该命令，完成前不取下一条 FIFO 记录，selector 2 也返回 0。

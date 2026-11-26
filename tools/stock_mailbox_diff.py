@@ -433,7 +433,7 @@ class FirmwarePair:
         assert logs[0] == logs[1]
         return 257
 
-    def boot_smoke(self, revision, strap, configuration, tdma):
+    def boot_smoke(self, revision, strap, configuration, tdma, hart7_payload=None):
         _, trace = self.make()
         trace.registers[0x194] = configuration
         trace.registers[0x140] = 0xFFFFFFFF
@@ -486,7 +486,9 @@ class FirmwarePair:
         assert trace.cpu.reg_read(UC_RISCV_REG_PC) == hart_entry
         assert trace.cpu.mem_read(released, 4) == struct.pack('<I', 1)
         for hart in (*waiting, 0):
-            run(hart, waiting[hart] if hart else release_context, entry, 10000)
+            context = run(hart, waiting[hart] if hart else release_context, entry, 10000)
+            if hart == 7 and hart7_payload is not None:
+                hart7_context = context
             assert trace.cpu.reg_read(UC_RISCV_REG_PC) == entry
             assert trace.cpu.reg_read(UC_RISCV_REG_SP) == 0x8401C000 + hart * 0x4000
         assert initialized == [*waiting, 0]
@@ -495,6 +497,10 @@ class FirmwarePair:
         assert trace.cpu.mem_read(TIMER + 0x104, 4) == struct.pack('<I', 250000)
         assert trace.cpu.mem_read(TIMER + 0x2c, 4) == struct.pack('<I', 0xea00fde8)
         assert trace.cpu.mem_read(TDMA + 0x204, 4) == struct.pack('<I', 0x71 if tdma else 0)
+        if hart7_payload is not None:
+            trace.hart = 7
+            trace.cpu.context_restore(hart7_context)
+            return hart7_payload(trace)
 
     def wifi_hwnat_init(self, synchronous):
         stock, rebuilt = self.make(status=int(synchronous))

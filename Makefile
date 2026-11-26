@@ -171,6 +171,10 @@ stock-diff: all
 boot-smoke: all
 	python3 tools/stock_mailbox_diff.py --boot-only --firmware $(FW) --data $(DATA) --elf build/lab.elf --output build/boot-smoke.json
 
+.PHONY: hart7-boot-test
+hart7-boot-test: all
+	python3 tools/fe_hart7_boot.py --firmware $(FW) --data $(DATA) --elf build/lab.elf --output build/hart7-boot.json
+
 build/ram-npu_rv32.bin: build/lab.elf
 	$(OBJCOPY) -O binary --only-section=.text $< $@
 
