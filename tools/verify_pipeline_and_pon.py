@@ -248,6 +248,21 @@ def test_pipeline_backpressure(pair):
     assert t.step() == 0
     assert t.pipe_stats()[2] == 0 and t.completion()[7] == 11
 
+    # RXCMD can consume the first command of a short frame while an older
+    # packet still waits for RXMBI. The PAD command is a later hart7 step.
+    t.inject(packet(4, tcp=True, size=1514))
+    t.inject(short_pkt)
+    assert t.step() == 1
+    t.consume()
+    assert t.step() == 1
+    t.consume()
+    assert t.step() == 1 and t.pipe_stats()[2] == 2
+    t.consume()
+    t.emit()
+    t.emit()
+    assert t.step() == 0 and t.completion()[7] == 13
+    assert t.r.cpu.mem_read(state + 56, 4) == bytes(4)
+
     return {
         "max_pipeline_depth": max_depth,
         "total_submitted": int(t.completion()[6]),

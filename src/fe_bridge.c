@@ -688,9 +688,16 @@ decision_done:
         fe_pipe_staged_bytes = (uint16_t)fe_runtime_owner.frame_bytes;
         fe_pipe_staged_valid = 1u;
     }
+    uint32_t before = fe_runtime_owner.phase;
     int result = npu_fe_owner_step(&fe_runtime_owner);
     if (result < 0)
         return fe_runtime_fault(NPU_FE_FAULT_STEP, ticks_10ms);
+    /* RXCMD may consume the first command before the padding doorbell.
+     * Account for it now, including while an older entry waits for RXMBI. */
+    if (before == NPU_FE_FORWARD && fe_runtime_owner.phase == NPU_FE_PAD) {
+        ++fe_pipe_cmd_cursor;
+        --fe_pipe_staged_cmds;
+    }
     if (fe_runtime_owner.phase == NPU_FE_EMPTY && fe_pipe_staged_valid) {
         uint32_t slot = npu_fe_pipeline_stats.tail;
         struct npu_fe_pipe_entry *e = &fe_pipe[slot];
