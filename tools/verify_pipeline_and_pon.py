@@ -14,6 +14,7 @@ REPO_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 from elftools.elf.elffile import ELFFile
+from unicorn import UC_HOOK_MEM_WRITE
 from stock_mailbox_diff import FirmwarePair, COMMAND, FIXTURE
 from fe_generic_diff import Generic, frame
 from native_fe_diff import Wired, packet
@@ -176,6 +177,71 @@ class PipelineHarness(Wired):
         self.r.hart = 3
         self.r.call(self.pair.symbols["npu_er_service"], step_limit=150000)
         self.r.hart = old_hart
+
+    def contend_at_forward(self):
+        # Another hart takes semaphore 27 after routing has acquired the ref.
+        phase = self.pair.symbols['fe_runtime_owner'] + 12
+        def contend(cpu, access, address, size, value, data):
+            if value == 2:
+                self.r.blocked_semaphores.add(27)
+        hook = self.r.cpu.hook_add(UC_HOOK_MEM_WRITE, contend, begin=phase, end=phase)
+        before = (self.pops, len(self.published), self.pipe_stats())
+        for _ in range(3):
+            res = self.step()
+            assert res == 1 and self.phase() == 2 and self.control()[2] == 0, (res, self.phase(), self.control())
+            assert (self.pops, len(self.published), self.pipe_stats()) == (before[0] + 1, *before[1:])
+        self.r.cpu.hook_del(hook)
+        self.r.blocked_semaphores.remove(27)
+
+
+def test_pipeline_handoff(pair):
+    for size in (1514, 60):
+        t = PipelineHarness(pair)
+        t.arm()
+        assert t.command(1) == (0, 63)
+        payload = packet(4, tcp=True, size=size)
+        addr, _ = t.inject(payload)
+        t.contend_at_forward()
+        ref = t.word('native_state') + 56
+        assert int.from_bytes(t.r.cpu.mem_read(ref, 4), 'little') == 1
+        assert t.command(5, epoch=2) == (-11, 63)
+        t.slots = 0
+        assert t.step() == 1 and t.phase() == 2 and not t.published
+        # Handoff succeeded; TX slot and PAD retries must not take it again.
+        t.r.blocked_semaphores.add(27)
+        t.slots = 8
+        assert t.step() == 1
+        t.consume()
+        if size < 72:
+            assert t.phase() == 3 and t.pipe_stats()[2] == 0
+            assert t.step() == 1
+            t.consume()
+        t.r.blocked_semaphores.remove(27)
+        ops = [info >> 24 & 7 for _, _, info in t.published]
+        assert ops == ([0, 5] if size < 72 else [0])
+        assert t.outputs[0][32:] == payload + bytes(max(0, 72 - size))
+        assert t.releases[addr] == 1 and t.pipe_stats()[2] == 1
+        assert t.command(5, epoch=2) == (-11, 63)
+        assert int.from_bytes(t.r.cpu.mem_read(ref, 4), 'little') == 1
+        t.emit()
+        for _ in range(4):
+            t.step()
+        assert t.pipe_stats()[2:] == (0, 1, 1, 1)
+        assert bytes(t.r.cpu.mem_read(ref, 4)) == bytes(4)
+        assert t.command(5, epoch=2) == (0, 63)
+    t = PipelineHarness(pair)
+    t.arm()
+    assert t.command(1) == (0, 63)
+    t.inject(packet(4, tcp=True, size=1514))
+    start = 0xfffffff0
+    t.tick = start
+    t.contend_at_forward()
+    t.r.blocked_semaphores.add(27)
+    t.tick = (start + 99) % (1 << 32)
+    assert t.step() == 1 and t.control()[2] == 0
+    assert t.step() == (1 << 32) - 1 and t.control()[2] == 1 and not t.published
+    assert t.word('npu_fe_fault_latch', 8) == 9  # WAIT_NATIVE_LOCK
+    return {"sizes": [1514, 60], "native_refs_after_drain": 0, "lock_timeout_ticks": 100}
 
 
 def test_pipeline_backpressure(pair):
@@ -370,13 +436,18 @@ def test_pon_16bit_gem_isolation_and_er(pair):
         dip = dip_base + bytes([100 + idx])
         pkt = build_ipv4_tcp_frame(SMAC, DMAC, sip, dip, 40000 + idx, 443, size=128)
         slot_addr = t.inject_pon(pkt, gem=gem)
+        if idx == 0:
+            t.contend_at_forward()
+        inflight = t.word('fe_auth_state') + 12
         assert t.step() == 1
         t.consume()
+        assert int.from_bytes(t.r.cpu.mem_read(inflight, 4), 'little') == 1
         tx_desc = struct.unpack("<8I", bytes(t.r.cpu.mem_read(slot_addr, 32)))
         assert (tx_desc[5] >> 28) == 8, f"GEM={gem} should reinject to PSE8, got {tx_desc[5]:#x}"
         assert ((tx_desc[4] >> 14) & 0xFFFF) == gem, "GEM bits in tx_desc[4] must be preserved"
         t.emit()
         assert t.step() == 0
+        assert bytes(t.r.cpu.mem_read(inflight, 4)) == bytes(4)
         admitted_gems.append(gem)
 
     # 2) Cross-GEM isolation: exact same 5-tuple as GEM=0xFFFF, but arriving on GEM=0xFFFE
@@ -425,19 +496,21 @@ def main():
     parser.add_argument("--data", type=Path, default=DEFAULT_STOCK_DATA)
     parser.add_argument("--elf", type=Path, default=DEFAULT_ELF)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--native-only", action="store_true", help="Skip the PON/ER profile tests")
     args = parser.parse_args()
     with args.elf.open("rb") as f:
         pair = FirmwarePair(args.firmware.read_bytes(), args.data.read_bytes(), ELFFile(f))
     res_pipe = test_pipeline_backpressure(pair)
     res_wdog = test_pipeline_watchdog_and_quiesce(pair)
-    res_pon = test_pon_16bit_gem_isolation_and_er(pair)
     out = {
         "passed": True,
         "elf_sha256": hashlib.sha256(args.elf.read_bytes()).hexdigest(),
         "pipeline_backpressure": res_pipe,
         "pipeline_watchdog_and_quiesce": res_wdog,
-        "pon_16bit_gem_isolation": res_pon,
+        "pipeline_handoff": test_pipeline_handoff(pair),
     }
+    if not args.native_only:
+        out["pon_16bit_gem_isolation"] = test_pon_16bit_gem_isolation_and_er(pair)
     if args.output is not None:
         args.output.write_text(json.dumps(out, indent=2) + "\n")
     print(json.dumps(out, indent=2))

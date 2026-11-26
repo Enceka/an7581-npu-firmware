@@ -630,22 +630,6 @@ int npu_native_fe_complete(void)
     return 0;
 }
 #if NPU_CT_FE_PIPELINE
-uint32_t npu_native_fe_take_pair(void)
-{
-    uint32_t granted;
-    uintptr_t lock = native_lock(&granted);
-    if (!granted)
-        return 0xffffffffu;
-    uint32_t pair_idx = 0u;
-    struct native_state *state = native_state;
-    if (state) {
-        pair_idx = state->fe_pair;
-        state->fe_pair = 0u;
-        state->fe_stamp_epoch = 0u;
-    }
-    native_unlock(lock);
-    return pair_idx;
-}
 int npu_native_fe_complete_pair(uint32_t pair_index)
 {
     if (!pair_index)

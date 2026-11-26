@@ -679,7 +679,9 @@ decision_done:
 #endif
         if (result)
             return result;
-#if !NPU_CT_FE_PIPELINE
+#if NPU_CT_FE_PIPELINE && NPU_CT_FE_NATIVE
+        fe_wait_start_tick = ticks_10ms;
+#elif !NPU_CT_FE_PIPELINE
         fe_completion_begin(ticks_10ms);
 #endif
     }
@@ -687,6 +689,17 @@ decision_done:
     /* Latch metadata once when transitioning out of decision (before PAD clears packet). */
     if (!fe_pipe_staged_valid &&
         (fe_runtime_owner.phase == NPU_FE_FORWARD || fe_runtime_owner.phase == NPU_FE_DROP)) {
+#if NPU_CT_FE_NATIVE
+        uint32_t slot = npu_fe_pipeline_stats.tail;
+        int moved = npu_fe_pipeline_handoff(slot, &fe_pipe[slot]);
+        if (moved == -11) {
+            if ((uint32_t)(ticks_10ms - fe_wait_start_tick) >= FE_WAIT_TIMEOUT_TICKS)
+                return fe_runtime_fault(NPU_FE_FAULT_WAIT_NATIVE_LOCK, ticks_10ms);
+            return NPU_TUNNEL_RETRY;
+        }
+        if (moved)
+            return fe_runtime_fault(NPU_FE_FAULT_AUTH_COMPLETE, ticks_10ms);
+#endif
         uint32_t sub_dropping = (fe_runtime_owner.phase == NPU_FE_DROP);
         fe_pipe_staged_cmds = (!sub_dropping && fe_runtime_owner.frame_bytes < 72u) ? 2u : 1u;
         fe_pipe_staged_pkts = sub_dropping ? 0u : 1u;
@@ -716,21 +729,7 @@ decision_done:
         e->packet = fe_pipe_staged_packet;
         e->frame_bytes = fe_pipe_staged_bytes;
         fe_pipe_staged_valid = 0u;
-        e->native_pair = 0u;
-        e->auth_slot = 0u;
         e->flags = 0u;
-#if NPU_CT_FE_NATIVE
-        uint32_t npair = npu_native_fe_take_pair();
-        if (npair == 0xffffffffu)
-            return fe_runtime_fault(NPU_FE_FAULT_WAIT_NATIVE_LOCK, ticks_10ms);
-        e->native_pair = (uint8_t)npair;
-#endif
-#if NPU_CT_FE_AUTH
-        uint32_t aslot = npu_fe_auth_take_slot();
-        if (aslot == 0xffffffffu)
-            return fe_runtime_fault(NPU_FE_FAULT_AUTH_COMPLETE, ticks_10ms);
-        e->auth_slot = (uint8_t)aslot;
-#endif
 #if NPU_CT_ETH_RETURN
         e->flags = npu_er_active() ? 1u : 0u;
 #endif

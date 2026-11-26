@@ -68,7 +68,6 @@ int npu_fe_auth_route(const struct npu_fe_owner *owner, const uint32_t tx[8]);
 int npu_fe_auth_complete(void);
 #if NPU_CT_FE_PIPELINE
 int npu_fe_auth_complete_slot(uint32_t slot);
-uint32_t npu_fe_auth_take_slot(void);
 #endif
 #endif
 extern const struct npu_fe_fallback_config npu_fe_fallback_config;
@@ -115,7 +114,6 @@ int npu_native_fe_take(struct npu_fe_owner *owner);
 int npu_native_fe_route(uintptr_t ethernet, uint32_t bytes, uint32_t tx[8]);
 int npu_native_fe_complete(void);
 #if NPU_CT_FE_PIPELINE
-uint32_t npu_native_fe_take_pair(void);
 int npu_native_fe_complete_pair(uint32_t pair_index);
 #endif
 #endif
@@ -134,6 +132,9 @@ struct npu_fe_pipe_entry {
     uint8_t auth_slot;
     uint16_t reserved;
 };
+#if NPU_CT_FE_NATIVE
+int npu_fe_pipeline_handoff(uint32_t slot, struct npu_fe_pipe_entry *entry);
+#endif
 struct npu_fe_pipeline_stats {
     uint32_t head;
     uint32_t tail;

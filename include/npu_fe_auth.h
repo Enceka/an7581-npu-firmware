@@ -18,7 +18,6 @@ static uint32_t fe_auth_passed, fe_auth_rejected;
 const uint32_t npu_ct_fe_auth_profile = 1;
 #if NPU_CT_FE_PIPELINE
 static struct npu_auth_ticket fe_auth_pipe_tickets[NPU_FE_PIPE_DEPTH];
-static uint32_t fe_auth_pipe_pending_slot;
 #endif
 
 #if NPU_CT_FE_AUTH_MAILBOX
@@ -130,36 +129,6 @@ int npu_fe_auth_complete(void)
     return result;
 }
 #if NPU_CT_FE_PIPELINE
-uint32_t npu_fe_auth_take_slot(void)
-{
-    uint32_t granted;
-    uintptr_t lock = native_lock(&granted);
-    if (!granted) return 0xffffffffu;
-    uint32_t slot = 0u;
-    if (fe_auth_ticket.lease) {
-        for (uint32_t i = 0u; i < NPU_FE_PIPE_DEPTH; ++i) {
-            if (!fe_auth_pipe_tickets[i].lease) {
-                fe_auth_pipe_tickets[i].epoch = fe_auth_ticket.epoch;
-                fe_auth_pipe_tickets[i].serial = fe_auth_ticket.serial;
-                fe_auth_pipe_tickets[i].lease = fe_auth_ticket.lease;
-                fe_auth_ticket.epoch = 0u;
-                fe_auth_ticket.serial = 0u;
-                fe_auth_ticket.lease = 0u;
-                fe_auth_packet = 0u;
-                fe_auth_bytes = 0u;
-                slot = i + 1u;
-                break;
-            }
-        }
-        if (!slot) {
-            native_unlock(lock);
-            return 0xffffffffu;
-        }
-    }
-    fe_auth_pipe_pending_slot = slot;
-    native_unlock(lock);
-    return slot;
-}
 int npu_fe_auth_complete_slot(uint32_t slot)
 {
     if (!slot) return 0;

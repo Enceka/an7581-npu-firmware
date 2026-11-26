@@ -381,6 +381,42 @@ uint32_t npu_fe_pad_alloc(void)
 #include "npu_auth_mailbox.h"
 #include "npu_bank1_gate_mailbox.h"
 
+#if NPU_CT_FE_PIPELINE && NPU_CT_FE_NATIVE
+/* Both references belong to the same popped token and move together. */
+int npu_fe_pipeline_handoff(uint32_t slot, struct npu_fe_pipe_entry *entry)
+{
+    uint32_t granted;
+    uintptr_t lock = native_lock(&granted);
+    if (!granted) return -11;
+#if NPU_CT_FE_AUTH
+    /* The previous occupant's ticket must retire before this tail is free. */
+    if (fe_auth_pipe_tickets[slot].lease) {
+        native_unlock(lock);
+        return NPU_AUTH_STALE;
+    }
+    entry->auth_slot = 0u;
+    if (fe_auth_ticket.lease) {
+        struct npu_auth_ticket *ticket = &fe_auth_pipe_tickets[slot];
+        ticket->epoch = fe_auth_ticket.epoch;
+        ticket->serial = fe_auth_ticket.serial;
+        ticket->lease = fe_auth_ticket.lease;
+        fe_auth_ticket.epoch = fe_auth_ticket.serial = fe_auth_ticket.lease = 0u;
+        fe_auth_packet = fe_auth_bytes = 0u;
+        entry->auth_slot = (uint8_t)(slot + 1u);
+    }
+#else
+    (void)slot;
+#endif
+    entry->native_pair = native_state ? (uint8_t)native_state->fe_pair : 0u;
+    if (native_state) {
+        native_state->fe_pair = 0u;
+        native_state->fe_stamp_epoch = 0u;
+    }
+    native_unlock(lock);
+    return 0;
+}
+#endif
+
 static void npu_sram_fill_ids(uint32_t address, uint32_t count)
 {
     for (uint32_t index = 0u; index < count; index += 2u)
