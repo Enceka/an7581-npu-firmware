@@ -18,6 +18,8 @@ def main():
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--port', type=int, default=5202)
     p.add_argument('--streams', type=int, choices=(1, 4), default=1)
+    p.add_argument('--radio-stats', action='store_true',
+                   help='record 5 GHz radio-wide aggregation and BA counters at each snapshot')
     p.add_argument('--omit', type=int, choices=range(11), default=0)
     p.add_argument('--rounds', type=int, choices=range(1, 4), default=3)
     a = p.parse_args()
@@ -31,6 +33,10 @@ def main():
     query = ('set -e; cat /proc/sys/kernel/random/boot_id '
              '/sys/bus/platform/devices/1fb50000.ethernet/ct_native_pair_policy '
              '/sys/kernel/debug/ppe/config /sys/kernel/debug/ppe/bind; iw dev phy1-ap0 station dump')
+    if a.radio_stats:
+        # mt7915_tx_stats_show prints its cached A-MPDU bins before refreshing the MIB.
+        query += ('; stats=/sys/kernel/debug/ieee80211/phy1/mt76/tx_stats; '
+                  'cat "$stats" >/dev/null; cat "$stats"')
 
     def snapshot(label, active=False):
         text = subprocess.check_output(ssh + [query], text=True, timeout=10)
