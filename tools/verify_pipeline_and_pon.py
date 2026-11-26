@@ -671,6 +671,101 @@ def test_ipv4_ordered_fragments(pair):
             'one_slot_at_a_time': True, 'replacement_and_quiesce': True}
 
 
+def test_ipv6_ordered_fragments(pair):
+    def setup():
+        test = PipelineHarness(pair)
+        test.arm()
+        assert test.command(1) == (0, 63)
+        return test
+
+    def body(start, size):
+        return bytes((index * 23 + 11) & 255 for index in range(start, start + size))
+
+    def fragment(test, start, size, more, ident=12345):
+        data = bytearray(frame(6, 62 + size, proto=44))
+        struct.pack_into('!BBHI', data, 54, 253, 0, start | more, ident)
+        data[62:] = body(start, size)
+        token, _ = test.inject(bytes(data))
+        test.r.cpu.mem_write(token, struct.pack('<II', len(data) | 14 << 20 | 1 << 28, 2 << 28))
+        return token
+
+    def drain(test, commands):
+        pops = test.pops
+        for token, op in commands:
+            test.slots = 0
+            assert test.step() == 1 and not test.pending and test.pops == pops
+            test.slots = 1
+            assert test.step() == 1 and len(test.pending) == 1 and test.pops == pops
+            addr, _, info = test.pending[0]
+            assert (addr, info >> 24 & 7) == (token, op)
+            test.consume()
+        test.slots = 8
+
+    for sizes in ((40, 48, 37), (40, 48, 32, 37)):
+        test = setup()
+        tokens = []
+        for idx, size in enumerate(sizes):
+            tokens.append(fragment(test, sum(sizes[:idx]), size, idx + 1 < len(sizes)))
+            test.slots = 0
+            pops, issued = test.pops, len(test.published)
+            test.step()
+            assert test.pops == pops + 1 and len(test.published) == issued
+            assert set(tokens) <= test.owned
+            if idx == 1:
+                for start, length, more, ident in ((40, 48, True, 12345), (96, 37, False, 12345),
+                                                    (88, 7, True, 12345), (88, 37, False, 12346)):
+                    invalid = fragment(test, start, length, more, ident)
+                    test.slots = 1
+                    assert test.step() == 1 and len(test.pending) == 1 and test.pending[0][0] == invalid
+                    test.consume()
+                    assert test.step() == 0 and test.releases[invalid] == 1 and not test.outputs
+        drain(test, [(tokens[0], 1), *((token, 0) for token in tokens)])
+        expected = frame(6, 54 + sum(sizes), proto=253)[:54] + body(0, sum(sizes))
+        assert test.outputs[-1][32:] == expected
+        test.emit()
+        assert test.step() == 0 and not test.owned and not test.accesses
+        assert test.retains[tokens[0]] == 1 and all(test.releases[token] == 1 for token in tokens)
+
+    for action in ('over-limit', 'replace', 'quiesce'):
+        test = setup()
+        old = []
+        for start in (0, 40, 80):
+            old.append(fragment(test, start, 40, True))
+            assert test.step() == 0
+        test.slots = 0
+        if action == 'over-limit':
+            old.append(fragment(test, 120, 40, True))
+            assert test.step() == 1
+            drain(test, [(token, 2) for token in old])
+            tail = fragment(test, 160, 37, False)
+            assert test.step() == 1
+            test.consume()
+            assert test.releases[tail] == 1
+        else:
+            held = old
+            if action == 'replace':
+                new = fragment(test, 0, 40, True, ident=67890)
+                assert test.step() == 1
+                drain(test, [(token, 2) for token in old])
+                assert test.step() == 0 and test.owned == {new}
+                held = [new]
+            assert test.r.call(pair.symbols['npu_fe_fallback_enable'], 0) == 1
+            for token in reversed(held):
+                test.slots = 0
+                test.step()
+                assert not test.pending and not test.control()[3]
+                test.slots = 1
+                assert test.step() == 1 and test.pending[0][0] == token
+                test.consume()
+            test.slots = 8
+            for _ in range(3): test.step()
+            assert test.control()[3]
+        assert all(test.releases[token] == 1 for token in old)
+        assert not test.owned and not test.outputs and not test.accesses
+    return {'pieces_forwarded': [3, 4], 'tx_commands': [4, 5], 'over_limit_releases': 5,
+            'stalled_each_segment': True, 'bad_key_and_offsets': True, 'replacement_and_quiesce': True}
+
+
 def test_pipeline_backpressure(pair):
     """Prove 8-slot pipeline drains BRIDGE_RX_FIFO even while RXMBI lags behind,
     eliminating the WAIT_PACKET deadlock when PSE shared buffer pressure occurs."""
@@ -980,6 +1075,7 @@ def main():
         out['tunnel_rx_pipeline'] = test_tunnel_rx(pair)
         out['ipv4_fragment_identity'] = test_ipv4_fragment_identity(pair)
         out['ipv4_ordered_fragments'] = test_ipv4_ordered_fragments(pair)
+        out['ipv6_ordered_fragments'] = test_ipv6_ordered_fragments(pair)
     if args.output is not None:
         args.output.write_text(json.dumps(out, indent=2) + "\n")
     print(json.dumps(out, indent=2))
