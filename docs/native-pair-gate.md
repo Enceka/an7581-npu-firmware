@@ -559,3 +559,23 @@ G7715 to Mac 464.063 Mbps, with aggregate router CPU 2.559% / 2.572%.
 Native rows, station association and conntrack remained stable; FE faults
 and drops were zero. Evidence is
 `build/private-ram-trials/native-lan1-source-abi3-hostbusy1/normal-en0-final1/`.
+
+## LAN1 to phone: 1.65 Gbps target
+
+Receiver averages below use the same wired Mac (`en6`, `192.168.1.120`)
+and 5 GHz phone (`192.168.1.215`). Forward means Mac to phone. Evidence
+IDs refer to `build/private-ram-trials/` in the board workspace.
+
+| Path | TCP streams / measured time / warm-up omitted | Forward | Reverse | Evidence |
+|---|---|---:|---:|---|
+| IPv4 hairpin NAT, hardware five-tuple binding (`.1:55215` to `.215:5202`) | 1 / 20 s / 0 s | 1653.21 Mbps | 1046.01 Mbps | `npu-scoped2-phone-routed-default-1795608979679357000` |
+| Direct native L2 bridge, three-run mean | 4 / 6 s / 2 s | 1181.96 Mbps | | `wlan-bidir-offload-review-20261126/report.json`, `summary.native_l2b_active_3run_avg.en6-forward` |
+| Direct bridge, CPU fallback active before traffic | 1 / 20 s / 2 s | 897.37 Mbps | 299.10 Mbps | `ct243-215-forward-1795699953650413000` (`ct_cpu_fallback=1`, policy `allowed=0 failed=1`) |
+
+To qualify the native path, alternate routed and direct runs with the same
+phone position, 2.5 GbE link, TCP single stream, TOS 0, 20 s and no omitted
+warm-up. Record the PHY rate and retransmits for each direction; the routed
+reference started at 2401.9 Mbps AP TX (160 MHz, HE MCS 11, two streams).
+Target three consecutive direct forward runs at or above 1650 Mbps each at
+the receiver, with active native bindings, FE completions advancing, no new
+faults or drops, and zero inflight after drain. Report reverse separately.
