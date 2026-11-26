@@ -72,6 +72,8 @@ Linux host mailbox 可将 `0x8xxxxxxx` 等真实 DMA 地址写入参数寄存器
 
 ### IPv4 两片拼接与提交所有权
 
+`CT_FE_TUNNEL_RX=1` 为该 LAN 保留四个 IPv4 首片槽，按源 IPv4 地址、目的 IPv4 地址、IP 协议和标识字段匹配。相同键的新首片替换旧首片，不同键优先使用空槽。四槽都占用时，第五个键按轮转顺序替换一个槽，旧缓冲区经通道 7 的 `op2` 归还。停收或 selector 2 清理会归还全部待处理首片。默认配置沿用一个 IPv4 槽和一个 IPv6 槽。
+
 IPv4 的 MF 清零包进入后续片路径，按原厂 `0x1602..0x16e4` 核对原始 16 位 ID、首片 IHL 及连续偏移：后续片的网络序分片字段左移三位并截成 16 位，必须等于首片 IP 总长减 IHL 字节数。后续片固定跳过 20 字节 IPv4 头，新增 payload 为 `length - offset - 52`。首片总长只更新一次；两段命令分别提交首片整个包（first=1）和后续片 payload（offset=`offset+52`、last=1）。后续包的 Ethernet type 为 PPPoE `0x8864` 时，首段附带 `0xc0320000 | byte_swap(merged)`；单层 VLAN `0x8100` 且内层 PPPoE 时使用 `0xc0360000`。`merged = first_length - first_offset - 82 + following_length - following_offset`，与原厂 patch 算术和字节序一致。
 
 `tunnel_submission` 保存各段范围及下一提交索引。首段队列满时保留两包和 IPv4 pending；首段成功后即清 IPv4 pending，随后只保留未提交后续段；后续段队列满不会重新发送首段。下一次 `npu_tunnel_receive_step()` 优先恢复该状态，不读取 FIFO，不重做头部修改。返回 0 为本次完成，`NPU_TUNNEL_RETRY`（1）为已持有待提交段，-1 为无包或包窗口错误。成功末段后清提交状态；重复调用不会重发上一包。提交状态非空时，selector 2 返回 0 并保留所有记录，避免释放拼接中的包。

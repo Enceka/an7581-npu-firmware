@@ -482,6 +482,81 @@ def test_tunnel_rx(pair):
             'selector2_while_held': True, 'quiesce_released_orphan': True}
 
 
+def test_ipv4_fragment_identity(pair):
+    def checksum(raw):
+        total = sum(struct.unpack('!%dH' % (len(raw) // 2), raw))
+        while total >> 16:
+            total = (total & 65535) + (total >> 16)
+        return total ^ 65535
+
+    # The first four keys share their ID and differ in just one field from key 0.
+    keys = [(1, 2, 17, 111), (3, 2, 17, 111), (1, 4, 17, 111),
+            (1, 2, 1, 111), (1, 2, 17, 222)]
+    def datagram(k, part, variant=0):
+        src, dst, proto, ident = keys[k]
+        body = bytes((i + k * 47 + variant) & 255 for i in range(72))
+        if proto == 17:
+            data = struct.pack('!4H', 2345, 5432, len(body) + 8, 0) + body
+        else:
+            data = bytearray(struct.pack('!BBHHH', 8, 0, 0, 123, 4) + body)
+            struct.pack_into('!H', data, 2, checksum(data))
+        chunk = data[:40] if part == 1 else data[40:] if part == 2 else data
+        ip = bytearray(struct.pack('!BBHHHBBHII', 0x45, 0, 20 + len(chunk), ident,
+                                   [0, 0x2000, 5][part], 64, proto, 0, 0xc0000200 | src,
+                                   0xc6336400 | dst))
+        struct.pack_into('!H', ip, 10, checksum(ip))
+        return bytes.fromhex('0200000000010400000000020800') + ip + chunk
+
+    t = PipelineHarness(pair)
+    t.arm()
+    assert t.command(1) == (0, 63)
+    def send(k, part, variant=0):
+        data = datagram(k, part, variant)
+        token, _ = t.inject(data)
+        t.r.cpu.mem_write(token, struct.pack('<II', len(data) | 14 << 20 | 1 << 27, 2 << 28))
+        t.step()
+        return token
+
+    def release(token):
+        assert len(t.pending) == 1 and t.pending[0][0] == token and t.pending[0][2] >> 24 & 7 == 2
+        t.consume()
+        assert t.step() == 0 and t.releases[token] == 1
+
+    def finish(k, variant=0):
+        send(k, 2, variant)
+        assert len(t.pending) == 2
+        t.consume()
+        t.consume()
+        assert t.outputs[-1][32:] == datagram(k, 0, variant)
+        t.emit()
+        assert t.step() == 0
+
+    roots = [send(k, 1) for k in range(4)]
+    assert t.owned == set(roots) and not t.published, 'independent first fragments evicted each other'
+    release(send(4, 2))  # Same addresses and protocol as key 0, wrong ID.
+    finish(2)  # A free slot precedes key 3; its duplicate must replace the existing key.
+    send(3, 1, variant=19)
+    release(roots[3])
+    for k in (1, 3, 0): finish(k, 19 if k == 3 else 0)
+    assert not t.owned and len(t.outputs) == 4 and not t.accesses
+
+    # A fifth distinct key evicts one of four slots; keep every surviving flow.
+    roots = [send(k, 1) for k in range(4)]
+    send(4, 1)
+    release(roots[0])
+    release(send(0, 2))
+    for k in (4, 3, 1, 2): finish(k)
+    assert not t.owned and len(t.outputs) == 8 and not t.accesses
+    roots = [send(k, 1) for k in range(4)]
+    assert t.r.call(pair.symbols['npu_fe_fallback_enable'], 0) == 1
+    for _ in roots:
+        assert t.step() == 1
+        t.consume()
+    for _ in range(3): t.step()
+    assert t.control()[3] and not t.owned and all(t.releases[root] == 1 for root in roots)
+    return {'ipv4_slots': 4, 'datagrams_compared_in_full': 8, 'orphan_slots_drained': 4}
+
+
 def test_pipeline_backpressure(pair):
     """Prove 8-slot pipeline drains BRIDGE_RX_FIFO even while RXMBI lags behind,
     eliminating the WAIT_PACKET deadlock when PSE shared buffer pressure occurs."""
@@ -789,6 +864,7 @@ def main():
         out['selector2_pipeline'] = test_selector2_pipeline(pair)
     if 'npu_ct_fe_tunnel_rx_profile' in pair.symbols:
         out['tunnel_rx_pipeline'] = test_tunnel_rx(pair)
+        out['ipv4_fragment_identity'] = test_ipv4_fragment_identity(pair)
     if args.output is not None:
         args.output.write_text(json.dumps(out, indent=2) + "\n")
     print(json.dumps(out, indent=2))

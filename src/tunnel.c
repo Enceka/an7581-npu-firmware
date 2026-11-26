@@ -25,11 +25,19 @@ static volatile uint32_t fragment_mtu[FRAGMENT_PORTS];
 static volatile uint32_t map_info_base;
 static volatile uint8_t srv6_lengths[SRV6_ROWS];
 static volatile uint8_t local_ipv6[16];
+#if NPU_CT_FE_TUNNEL_RX
+/* Slot zero stays IPv6; bound the number of packet-pool buffers held by IPv4. */
+#define REASSEMBLY_SLOTS 5u
+static uint32_t ipv4_victim;
+static uint32_t ipv4_submitting_slot;
+#else
+#define REASSEMBLY_SLOTS 2u
+#endif
 static volatile struct {
     uint32_t offset;
     uint32_t length;
     uint32_t packet;
-} reassembly_pending[2];
+} reassembly_pending[REASSEMBLY_SLOTS];
 static uint32_t bridge_rx_count;
 #if NPU_CT_FE_TUNNEL_FLUSH
 const uint32_t npu_ct_fe_tunnel_flush_profile = 1u;
@@ -150,7 +158,7 @@ static uint16_t release_reassembly(struct npu_channel7_target *tail)
 {
     if (tunnel_submission.count != 0u)
         return 0u;
-    for (uint32_t remaining = 2u; remaining != 0u; --remaining) {
+    for (uint32_t remaining = REASSEMBLY_SLOTS; remaining != 0u; --remaining) {
         uint32_t index = remaining - 1u;
         if (reassembly_pending[index].packet == 0u)
             continue;
@@ -199,6 +207,9 @@ static int submission_resume(struct npu_channel7_target *tail)
         }
         if (i == 0u) {
             uint32_t family = tunnel_submission.count == 2u ? 1u : 0u;
+#if NPU_CT_FE_TUNNEL_RX
+            if (family) family = ipv4_submitting_slot;
+#endif
             reassembly_pending[family].packet = 0u;
             reassembly_pending[family].length = 0u;
             reassembly_pending[family].offset = 0u;
@@ -218,21 +229,45 @@ static int queue_release(uint32_t length, uint32_t packet)
     return 0;
 }
 
-static int ipv4_following(uint32_t length, uint32_t packet, uint32_t offset)
+static int ipv4_key_equal(uint32_t first_header, uint32_t header)
 {
-    uint32_t first_packet = reassembly_pending[1].packet;
-    if (first_packet == 0u)
-        return -1;
-    uint32_t first_offset = reassembly_pending[1].offset;
-    uint32_t first_length = reassembly_pending[1].length;
-    uint32_t first_header = first_packet + 32u + first_offset;
-    uint32_t header = packet + 32u + offset;
     if (npu_mmio_read16(first_header + 4u) != npu_mmio_read16(header + 4u) ||
         npu_mmio_read8(first_header + 9u) != npu_mmio_read8(header + 9u))
-        return -1;
+        return 0;
     for (uint32_t pos = 12u; pos < 20u; ++pos)
-        if (npu_mmio_read8(first_header + pos) != npu_mmio_read8(header + pos))
-            return -1;
+        if (npu_mmio_read8(first_header + pos) != npu_mmio_read8(header + pos)) return 0;
+    return 1;
+}
+
+/* Match the key before choosing a free slot: an earlier slot may have drained. */
+static uint32_t ipv4_slot(uint32_t header, int first)
+{
+    uint32_t empty = 0u;
+    for (uint32_t i = 1u; i < REASSEMBLY_SLOTS; ++i) {
+        uint32_t token = reassembly_pending[i].packet;
+        if (!token) {
+            if (!empty) empty = i;
+        } else if (ipv4_key_equal(token + 32u + reassembly_pending[i].offset, header)) {
+            return i;
+        }
+    }
+    if (!first || empty) return first ? empty : 0u;
+#if NPU_CT_FE_TUNNEL_RX
+    uint32_t slot = 1u + ipv4_victim;
+    ipv4_victim = slot == REASSEMBLY_SLOTS - 1u ? 0u : slot;
+    return slot;
+#else
+    return 1u;
+#endif
+}
+
+static int ipv4_following(uint32_t length, uint32_t packet, uint32_t offset, uint32_t slot)
+{
+    uint32_t first_packet = reassembly_pending[slot].packet;
+    uint32_t first_offset = reassembly_pending[slot].offset;
+    uint32_t first_length = reassembly_pending[slot].length;
+    uint32_t first_header = first_packet + 32u + first_offset;
+    uint32_t header = packet + 32u + offset;
     uint32_t header_bytes = (npu_mmio_read8(first_header) & 15u) * 4u;
     uint32_t total = network_half(npu_mmio_read16(first_header + 2u));
     uint32_t fragment_offset = network_half(npu_mmio_read16(header + 6u));
@@ -266,6 +301,9 @@ static int ipv4_following(uint32_t length, uint32_t packet, uint32_t offset)
 #endif
     tunnel_submission.next = 0u;
     tunnel_submission.count = 2u;
+#if NPU_CT_FE_TUNNEL_RX
+    ipv4_submitting_slot = slot;
+#endif
     return 0;
 }
 
@@ -326,9 +364,10 @@ static int reassembly_first(uint32_t length, uint32_t packet)
     if ((descriptor & (1u << 27u)) != 0u) {
         npu_mmio_write32(packet, 0x2270u);
         uint16_t fragment = npu_mmio_read16(header + 6u);
+        index = ipv4_slot(header, fragment & 0x20u);
+        if (!index) return -1;
         if ((fragment & 0x20u) == 0u)
-            return ipv4_following(length, packet, offset);
-        index = 1u;
+            return ipv4_following(length, packet, offset, index);
         npu_mmio_write16(header + 6u, fragment & 0xffdfu);
     } else if ((descriptor & (1u << 28u)) != 0u) {
         npu_mmio_write32(packet, 0x270u);
@@ -414,14 +453,21 @@ int npu_tunnel_flush_tracked(struct npu_channel7_target *tail)
 }
 
 #if NPU_CT_FE_TUNNEL_FLUSH
+static int has_pending_fragments(void)
+{
+    for (uint32_t i = 0; i < REASSEMBLY_SLOTS; ++i)
+        if (reassembly_pending[i].packet) return 1;
+    return 0;
+}
+
 uint16_t npu_tunnel_request_fe_flush(void)
 {
     uintptr_t lock = npu_tunnel_try_lock();
     if (!lock) return 0;
-    uint16_t done = !tunnel_submission.count && !reassembly_pending[0].packet &&
-                    !reassembly_pending[1].packet && !flush_inflight;
+    int pending = has_pending_fragments();
+    uint16_t done = !tunnel_submission.count && !pending && !flush_inflight;
     /* A partially submitted fragment owns the doorbells until it resumes. */
-    if (!tunnel_submission.count && (reassembly_pending[0].packet || reassembly_pending[1].packet))
+    if (!tunnel_submission.count && pending)
         flush_requested = 1u;
     npu_tunnel_unlock(lock);
     return done;
@@ -435,7 +481,7 @@ int npu_tunnel_flush_submit_one(uint32_t *packet, uint32_t *length)
     if (!lock) return 0;
     int issued = 0;
     if (!tunnel_submission.count) {
-        for (unsigned i = 2; i != 0; --i) {
+        for (unsigned i = REASSEMBLY_SLOTS; i != 0; --i) {
             unsigned slot = i - 1u;
             if (!reassembly_pending[slot].packet) continue;
             *packet = reassembly_pending[slot].packet;
@@ -449,7 +495,7 @@ int npu_tunnel_flush_submit_one(uint32_t *packet, uint32_t *length)
             break;
         }
     }
-    if (!reassembly_pending[0].packet && !reassembly_pending[1].packet) flush_requested = 0u;
+    if (!has_pending_fragments()) flush_requested = 0u;
     npu_tunnel_unlock(lock);
     return issued;
 }
