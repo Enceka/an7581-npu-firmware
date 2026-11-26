@@ -612,6 +612,7 @@ def tunnel_reassembly_cases(pair, code, globals_base, command):
                     trace.cpu.mmio_map(base, 0x1000, read, index, write, index)
                     trace.cpu.mem_map(0x20004000, 0x4000)
                     queues[index].extend(packet & 0x1fffffff for packet in packets)
+                held = {}
                 for protocol, packet in zip(order, packets):
                     offset = 14
                     length = 160 + protocol * 20
@@ -634,8 +635,25 @@ def tunnel_reassembly_cases(pair, code, globals_base, command):
                     stock_length, stock_packet = struct.unpack('<II', stock.cpu.mem_read(command + 0x400, 8))
                     assert (stock_length, stock_packet) == (length, packet)
                     assert stock.call(code + 0x896, 7, stock_length, stock_packet, step_limit=30000) == 0
-                    assert rebuilt.call(pair.symbols['npu_tunnel_receive_step'], step_limit=30000) == 0
+                    step = pair.symbols['npu_tunnel_receive_step']
+                    blocked = not available and protocol in held
+                    assert rebuilt.call(step, step_limit=30000) == int(blocked)
                     assert logs[0] == logs[1]
+                    if blocked:
+                        queued = list(queues[1])
+                        for _ in range(2):
+                            logs[1].clear()
+                            assert rebuilt.call(step) == 1
+                            assert logs[1] == [('read', base + 0x6c, 4, len(queued))]
+                            assert queues[1] == queued
+                        capacity[1] = 1
+                        logs[1].clear()
+                        assert rebuilt.call(step) == 0 and queues[1] == queued
+                        assert logs[1][-1] == ('write', base + 0x1e0, 4, held[protocol] & 0x1fffffff)
+                        assert len([e for e in logs[1] if e[0] == 'write']) == 7
+                        capacity[1] = 0
+                        guards += 3
+                    held[protocol] = packet
                     assert stock.cpu.mem_read(packet, length) == rebuilt.cpu.mem_read(packet, length)
                     for pending in (0, 1):
                         assert stock.cpu.mem_read(globals_base + 0x3780 + pending * 12, 12) == rebuilt.cpu.mem_read(
@@ -655,16 +673,23 @@ def tunnel_reassembly_cases(pair, code, globals_base, command):
                     assert rebuilt_packet_bytes == [bytes(rebuilt.cpu.mem_read(packet, 160 + protocol * 20))
                                                     for protocol, packet in zip(order, packets)]
                     guards += 1
+                if not available:
+                    for _ in range(2):
+                        logs[1].clear()
+                        assert rebuilt.call(pair.symbols['npu_tunnel_dispatch'], command, 16) == 0
+                        assert logs[1] == [('read', base + 0x6c, 4, 0)]
+                        assert bytes(rebuilt.cpu.mem_read(pair.symbols['reassembly_pending'], 24)) == pending_before
+                    capacity[:] = [1, 1]
+                    guards += 2
                 for protocol in (0, 1):
                     if protocol not in order:
                         continue
                     length = 160 + protocol * 20
                     packet = packets[len(order) - 1 - order[::-1].index(protocol)]
-                    if available:
-                        expected_writes += [('write', base + offset, 4, value) for offset, value in
-                                            ((0x1e4, length << 16), (0x1e8, 0xc2000007),
-                                             (0x1ec, 0), (0x1f0, 0), (0x1f4, 0), (0x1f8, 0),
-                                             (0x1e0, packet & 0x1fffffff))]
+                    expected_writes += [('write', base + offset, 4, value) for offset, value in
+                                        ((0x1e4, length << 16), (0x1e8, 0xc2000007),
+                                         (0x1ec, 0), (0x1f0, 0), (0x1f4, 0), (0x1f8, 0),
+                                         (0x1e0, packet & 0x1fffffff))]
                 for trace, irq, log in zip((stock, rebuilt), (code + 0x2a3c, pair.symbols['npu_mailbox_interrupt']), logs):
                     trace.cpu.mem_write(command, struct.pack('<4I', 6, 0, 2, 0xffffffff))
                     trace.registers[trace.slot] = command
@@ -680,8 +705,6 @@ def tunnel_reassembly_cases(pair, code, globals_base, command):
                 assert stock.cpu.mem_read(globals_base + 0x3780, 24) == rebuilt.cpu.mem_read(
                     pair.symbols['reassembly_pending'], 24) == bytes(24)
                 cases += 1
-                if not available:
-                    guards += 1
                 for trace, log, irq in zip((stock, rebuilt), logs, (code + 0x2a3c, pair.symbols['npu_mailbox_interrupt'])):
                     trace.registers[trace.slot + 12] = 0x800 | synchronous
                     trace.outbound_reads = 0
@@ -757,15 +780,53 @@ def tunnel_reassembly_cases(pair, code, globals_base, command):
                 assert logs[1] == [('read', 0x1ec1206c, 4, available << 8 | 1),
                                    ('read', 0x1ec120f0, 4, raw_packet)]
             elif failure.startswith('short_'):
-                assert rebuilt_result == (0 if available else 0xffffffff)
+                assert rebuilt_result == (0 if available else 1)
                 assert rebuilt.cpu.mem_read(packet, length) == payload
                 assert len([event for event in logs[1] if event[0] == 'write']) == (7 if available else 0)
             else:
                 assert stock.call(code + 0x396, 7, command + 0x400, command + 0x404) == 0
                 assert stock.call(code + 0x896, 7, length, packet) == 0xffffffff
                 stock_result = stock.call(code + 0x648, 7, length, packet)
-                assert rebuilt_result == stock_result and logs[0] == logs[1]
+                assert rebuilt_result == (stock_result if available else 1) and logs[0] == logs[1]
                 assert stock.cpu.mem_read(packet, length) == rebuilt.cpu.mem_read(packet, length)
                 cases += 1
+            if rebuilt_result == 1:
+                step = pair.symbols['npu_tunnel_receive_step']
+                for _ in range(2):
+                    logs[1].clear()
+                    assert rebuilt.call(step) == 1
+                    assert logs[1] == [('read', 0x1ec1206c, 4, 1)]
+                available = 1
+                logs[1].clear()
+                assert rebuilt.call(step) == 0
+                assert len(logs[1]) == 8 and logs[1][-1] == ('write', 0x1ec121e0, 4, raw_packet)
+                guards += 3
             guards += 1
+    # One TX slot for two held families: clear only the accepted release.
+    _, rebuilt = pair.make()
+    slot = [1]
+    submitted = []
+    def status(cpu, offset, size, data):
+        assert offset == 0x6c
+        return slot[0] << 8
+    def submit(cpu, offset, size, value, data):
+        if offset == 0x1e0:
+            assert slot[0]
+            submitted.append(value)
+            slot[0] -= 1
+    rebuilt.cpu.mmio_map(0x1ec12000, 0x1000, status, None, submit, None)
+    pending = pair.symbols['reassembly_pending']
+    v6 = struct.pack('<III', 14, 160, 0x20004000)
+    v4 = struct.pack('<III', 14, 128, 0x20005000)
+    rebuilt.cpu.mem_write(pending, v6 + v4)
+    rebuilt.cpu.mem_write(command, struct.pack('<4I', 6, 0, 2, 0))
+    flush = pair.symbols['npu_tunnel_dispatch']
+    for _ in range(3):
+        assert rebuilt.call(flush, command, 16) == 0 and submitted == [0x5000]
+        assert rebuilt.cpu.mem_read(pending, 24) == v6 + bytes(12)
+    slot[0] = 1
+    for _ in range(2):
+        assert rebuilt.call(flush, command, 16) == 1 and submitted == [0x5000, 0x4000]
+        assert rebuilt.cpu.mem_read(pending, 24) == bytes(24)
+    guards += 5
     return cases, guards

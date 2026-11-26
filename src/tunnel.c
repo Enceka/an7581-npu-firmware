@@ -149,7 +149,8 @@ static uint16_t release_reassembly(void)
         uint32_t index = remaining - 1u;
         if (reassembly_pending[index].packet == 0u)
             continue;
-        bridge_release(reassembly_pending[index].length, reassembly_pending[index].packet);
+        if (bridge_release(reassembly_pending[index].length, reassembly_pending[index].packet))
+            return 0u;
         reassembly_pending[index].packet = 0u;
         reassembly_pending[index].length = 0u;
         reassembly_pending[index].offset = 0u;
@@ -164,6 +165,15 @@ static uint16_t network_half(uint16_t value)
 
 static int submission_resume(void)
 {
+    /* One span is a release; two or three spans form a complete packet. */
+    if (tunnel_submission.count == 1u) {
+        struct reassembly_span *span = &tunnel_submission.segments[0];
+        if (bridge_release(span->length, span->packet))
+            return NPU_TUNNEL_RETRY;
+        *span = (struct reassembly_span){0};
+        tunnel_submission.count = 0u;
+        return 0;
+    }
     while (tunnel_submission.next < tunnel_submission.count) {
         const uint32_t i = tunnel_submission.next;
         const struct reassembly_span *span = &tunnel_submission.segments[i];
@@ -188,6 +198,13 @@ static int submission_resume(void)
     tunnel_submission.count = 0u;
     tunnel_submission.next = 0u;
     return 0;
+}
+
+static int release_or_retry(uint32_t length, uint32_t packet)
+{
+    tunnel_submission.segments[0] = (struct reassembly_span){packet, (uint16_t)length, 0u};
+    tunnel_submission.count = 1u;
+    return submission_resume();
 }
 
 static int ipv4_following(uint32_t length, uint32_t packet, uint32_t offset)
@@ -288,11 +305,6 @@ static int reassembly_first(uint32_t length, uint32_t packet)
         if ((fragment & 0x20u) == 0u)
             return ipv4_following(length, packet, offset);
         index = 1u;
-        if (reassembly_pending[index].packet != 0u)
-            bridge_release(reassembly_pending[index].length, reassembly_pending[index].packet);
-        reassembly_pending[index].packet = packet;
-        reassembly_pending[index].length = length;
-        reassembly_pending[index].offset = offset;
         npu_mmio_write16(header + 6u, fragment & 0xffdfu);
     } else if ((descriptor & (1u << 28u)) != 0u) {
         npu_mmio_write32(packet, 0x270u);
@@ -307,16 +319,16 @@ static int reassembly_first(uint32_t length, uint32_t packet)
         if (fragment != 1u || (payload & 7u))
             return -1;
         index = 0u;
-        if (reassembly_pending[index].packet != 0u)
-            bridge_release(reassembly_pending[index].length, reassembly_pending[index].packet);
-        reassembly_pending[index].packet = packet;
-        reassembly_pending[index].length = length;
-        reassembly_pending[index].offset = offset;
         npu_mmio_write8(header + 6u, npu_mmio_read8(header + 40u));
     } else {
         return -1;
     }
-    return 0;
+    uint32_t old_packet = reassembly_pending[index].packet;
+    uint32_t old_length = reassembly_pending[index].length;
+    reassembly_pending[index].packet = packet;
+    reassembly_pending[index].length = length;
+    reassembly_pending[index].offset = offset;
+    return old_packet ? release_or_retry(old_length, old_packet) : 0;
 }
 
 int npu_tunnel_receive_step(void)
@@ -337,7 +349,7 @@ int npu_tunnel_receive_step(void)
     int result = reassembly_first(length, packet);
     if (result >= 0)
         return result;
-    return bridge_release(length, packet);
+    return release_or_retry(length, packet);
 }
 
 uint16_t npu_tunnel_dispatch(uint32_t parameter, uint16_t length)
