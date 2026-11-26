@@ -12,6 +12,14 @@ CT_TDMA_BANK ?= 0
 CT_NATIVE_PAIRS ?= 0
 CT_FE_GENERIC ?= 0
 CT_FE_NATIVE ?= 0
+CT_FE_PON_GENERIC ?= 0
+CT_FE_PON_AUTH ?= 0
+CT_FE_PIPELINE ?= 0
+CT_FE_AUTH ?= 0
+CT_FE_AUTH_MAILBOX ?= 0
+CT_BANK1_GATE ?= 0
+CT_ETH_RETURN ?= 0
+CT_ETH_RETURN_DMA ?= 0
 CT_FE_SOURCE_PORT ?= 24
 CT_FE_MAX_FRAME ?= 1518
 ifneq ($(filter $(CT_FE_NATIVE),0 1),$(CT_FE_NATIVE))
@@ -57,11 +65,12 @@ FLAGS := -march=$(ARCH) -mabi=ilp32 -mcmodel=medany -mno-relax -msmall-data-limi
 FLAGS += -B$(TOOLCHAIN)/bin/
 FLAGS += -DNPU_CT_BRIDGE_GUARD=$(CT_BRIDGE_GUARD) -DNPU_CT_SHORT_PAD=$(CT_SHORT_PAD) -DNPU_CT_TDMA_BANK=$(CT_TDMA_BANK)
 FLAGS += -DNPU_CT_NATIVE_PAIRS=$(CT_NATIVE_PAIRS)
-FLAGS += -DNPU_CT_FE_NATIVE=$(CT_FE_NATIVE)
+FLAGS += -DNPU_CT_FE_AUTH=$(CT_FE_AUTH) -DNPU_CT_FE_AUTH_MAILBOX=$(CT_FE_AUTH_MAILBOX) -DNPU_CT_BANK1_GATE=$(CT_BANK1_GATE) -DNPU_CT_ETH_RETURN=$(CT_ETH_RETURN) -DNPU_CT_ETH_RETURN_DMA=$(CT_ETH_RETURN_DMA)
+FLAGS += -DNPU_CT_FE_NATIVE=$(CT_FE_NATIVE) -DNPU_CT_FE_PON_GENERIC=$(CT_FE_PON_GENERIC) -DNPU_CT_FE_PON_AUTH=$(CT_FE_PON_AUTH) -DNPU_CT_FE_PIPELINE=$(CT_FE_PIPELINE)
 FLAGS += -DNPU_CT_FE_GENERIC=$(CT_FE_GENERIC) -DNPU_CT_FE_SOURCE_PORT=$(CT_FE_SOURCE_PORT) -DNPU_CT_FE_MAX_FRAME=$(CT_FE_MAX_FRAME)
 FW ?= npu_rv32.bin
 DATA ?= npu_data.bin
-OBJECTS := build/payload.o build/instructions.o build/platform.o build/uart.o build/mailbox.o build/wifi_host_rx.o build/tunnel.o build/fe_bridge.o
+OBJECTS := build/payload.o build/instructions.o build/platform.o build/uart.o build/mailbox.o build/wifi_host_rx.o build/tunnel.o build/fe_bridge.o build/ingress_auth.o build/eth_return.o
 
 .PHONY: all bootstrap inspect check evidence encoding-experiment host-test ct-guard-test ct-short-pad-test stock-diff boot-smoke ram-payload fe-fault-latch-test clean
 all: build/libnpu-payload.a build/lab.elf build/lab.dis build/lab.attributes
@@ -103,15 +112,21 @@ build/.ct-native-pairs-$(CT_NATIVE_PAIRS): | build
 	rm -f build/.ct-native-pairs-0 build/.ct-native-pairs-1
 	touch $@
 
-build/.ct-fe-native-$(CT_FE_NATIVE): | build
+build/.ct-fe-native-$(CT_FE_NATIVE)-$(CT_FE_PON_GENERIC)-$(CT_FE_PON_AUTH)-$(CT_FE_PIPELINE)-$(CT_FE_AUTH)-$(CT_FE_AUTH_MAILBOX)-$(CT_BANK1_GATE)-$(CT_ETH_RETURN)-$(CT_ETH_RETURN_DMA): | build
 	rm -f build/.ct-fe-native-*
 	touch $@
 
-build/mailbox.o build/fe_bridge.o: build/.ct-fe-native-$(CT_FE_NATIVE)
+build/mailbox.o build/fe_bridge.o build/wifi_host_rx.o build/eth_return.o build/ingress_auth.o: build/.ct-fe-native-$(CT_FE_NATIVE)-$(CT_FE_PON_GENERIC)-$(CT_FE_PON_AUTH)-$(CT_FE_PIPELINE)-$(CT_FE_AUTH)-$(CT_FE_AUTH_MAILBOX)-$(CT_BANK1_GATE)-$(CT_ETH_RETURN)-$(CT_ETH_RETURN_DMA)
 
 build/.ct-fe-generic-$(CT_FE_GENERIC)-$(CT_FE_SOURCE_PORT)-$(CT_FE_MAX_FRAME): | build
 	rm -f build/.ct-fe-generic-*
 	touch $@
+
+build/eth_return.o: src/eth_return.c include/npu_eth_return.h include/npu_eth_return_abi.h | build
+	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
+
+build/ingress_auth.o: src/ingress_auth.c include/npu_ingress_auth.h | build
+	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
 
 build/fe_bridge.o: src/fe_bridge.c build/.ct-fe-generic-$(CT_FE_GENERIC)-$(CT_FE_SOURCE_PORT)-$(CT_FE_MAX_FRAME) | build
 	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
@@ -182,4 +197,4 @@ ct-short-pad-test: | build
 clean:
 	rm -rf build
 
--include build/payload.d build/platform.d build/uart.d build/mailbox.d build/wifi_host_rx.d build/tunnel.d build/fe_bridge.d
+-include build/payload.d build/platform.d build/uart.d build/mailbox.d build/wifi_host_rx.d build/tunnel.d build/fe_bridge.d build/eth_return.d

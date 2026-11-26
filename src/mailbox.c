@@ -374,7 +374,12 @@ uint32_t npu_fe_pad_alloc(void)
 }
 #endif
 
+#include "npu_bank1_gate.h"
 #include "npu_native_pairs.h"
+#include "npu_fe_auth.h"
+#include "npu_eth_return_mailbox.h"
+#include "npu_auth_mailbox.h"
+#include "npu_bank1_gate_mailbox.h"
 
 static void npu_sram_fill_ids(uint32_t address, uint32_t count)
 {
@@ -883,6 +888,21 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
         npu_semaphore_release(lock, hart);
         return NPU_WIFI_RX_WORK_EMPTY;
     }
+#if NPU_CT_BANK1_GATE
+    /* The first OPEN profile only authorizes FE24. Gateway traffic takes
+     * the established host receive path even if the TDMA ring is full. */
+    if (length>=6u && npu_ct_gateway_destination(packet->address+offset) &&
+        (!(bank1_gate.mask & 2u) || bank1_gate.fault)) {
+        native_unlock(pair_lock);
+        npu_semaphore_release(lock,hart);
+        return NPU_WIFI_RX_WORK_EMPTY;
+    }
+    if (bank1_gate_owner && bank1_gate_owner[buffer_id]) {
+        native_unlock(pair_lock);
+        npu_semaphore_release(lock,hart);
+        return NPU_WIFI_RX_WORK_RETRY;
+    }
+#endif
     if (consumer >= NPU_WIFI_TDMA_RING_SIZE || free < 10u ||
         (npu_mmio_read32(slot + 4u) & NPU_WIFI_TDMA_DESC_AVAILABLE) == 0u) {
         native_unlock(pair_lock);
@@ -913,6 +933,17 @@ static enum npu_wifi_rx_work_result wifi_rx_tdma_submit(uint32_t selector,
         ++native_state->pairs[native_slot - 1u].inflight;
         native_state->buffers[buffer_id].pair = native_slot;
     }
+#if NPU_CT_BANK1_GATE
+    if (native_message==0x7f8087ffu) {
+        if (!bank1_gate_owner || bank1_gate.outstanding[selector]>=NPU_WIFI_POOL_COUNT) {
+            gate_fault(1);
+            native_unlock(pair_lock);npu_semaphore_release(lock,hart);
+            return NPU_WIFI_RX_WORK_RETRY;
+        }
+        bank1_gate_owner[buffer_id]=(uint8_t)(selector+1);
+        ++bank1_gate.outstanding[selector];
+    }
+#endif
 #endif
 #if NPU_CT_SHORT_PAD
     /* Only the successful submitter owns this slot. Leave RXD, BA and host
@@ -1017,6 +1048,14 @@ enum npu_wifi_rx_work_result npu_wifi_rx_tdma_complete(void)
         return NPU_WIFI_RX_WORK_EMPTY;
 #endif
     uint32_t buffer_id = completion & 0xffffu;
+#if NPU_CT_BANK1_GATE
+    uint32_t gate_granted;
+    uintptr_t gate_lock=native_lock(&gate_granted);
+    if (!gate_granted) return NPU_WIFI_RX_WORK_RETRY;
+    int gate_valid=gate_completion_valid(buffer_id,done_base!=NPU_WIFI_TDMA_BASE);
+    native_unlock(gate_lock);
+    if (!gate_valid) return NPU_WIFI_RX_WORK_RETRY;
+#endif
     int status = -1;
     if (buffer_id < NPU_WIFI_POOL_COUNT) {
         if ((completion & NPU_WIFI_TDMA_DONE_RELEASE) == 0u) {
@@ -1066,6 +1105,9 @@ enum npu_wifi_rx_work_result npu_wifi_rx_tdma_complete(void)
     }
 acknowledge:
 #if NPU_CT_NATIVE_PAIRS
+#if NPU_CT_BANK1_GATE
+    bank1_gate.pending_buffer=done_base!=NPU_WIFI_TDMA_BASE?buffer_id+1:0;
+#endif
     native_completion.result = status == 0 ? NPU_WIFI_RX_WORK_DONE : NPU_WIFI_RX_WORK_DROPPED;
     native_completion.done_base = done_base;
     native_completion.pending = 1u;
@@ -1100,6 +1142,13 @@ static enum npu_wifi_rx_work_result wifi_rx_route_bridge(uint32_t selector,
 #if NPU_CT_NATIVE_PAIRS
     if (native_cpu_fallback)
         return wifi_rx_enqueue_host(selector, packet, 0u, 0u, 0, owner);
+#endif
+#if NPU_CT_BANK1_GATE
+    /* FE24 is the only OPEN source in ABI1. Gateway host fallback must also
+     * work before TDMA initialization or while its producer is stopped. */
+    if (packet->length>header_length && packet->length-header_length>=8u &&
+        npu_ct_gateway_destination(packet->address+header_length+2u))
+        return wifi_rx_enqueue_host(selector,packet,0u,0u,0,owner);
 #endif
     if (wifi_rx_tdma_base == 0u)
         return NPU_WIFI_RX_WORK_RETRY;
@@ -2068,6 +2117,9 @@ int npu_wifi_runtime_init(void)
 
 void npu_wifi_runtime_step(uint32_t hart)
 {
+#if NPU_CT_ETH_RETURN
+    if (hart == 3u) npu_er_service();
+#endif
     const volatile struct npu_wifi_message_state *state = &wifi_state;
     if (state->driver_model != 2u)
         return;
@@ -2639,6 +2691,15 @@ void npu_mailbox_init(void)
     npu_mbox_register(1u, NPU_WIFI_HWNAT_INIT_ID, wifi_config_handler);
 #if NPU_CT_NATIVE_PAIRS
     npu_mbox_register(1u, 34u, native_mailbox);
+#endif
+#if NPU_CT_ETH_RETURN
+    npu_mbox_register(1u, ER_FUNC, er_mailbox);
+#endif
+#if NPU_CT_FE_AUTH_MAILBOX
+    npu_mbox_register(1u, AUTH_MBOX_FUNC, auth_mailbox);
+#endif
+#if NPU_CT_BANK1_GATE
+    npu_mbox_register(1u,GATE_FUNC,gate_mailbox);
 #endif
     for (uint32_t function_id = 19u; function_id <= 28u; ++function_id)
         npu_mbox_register(1u, function_id, wifi_empty_set_handler);

@@ -1,4 +1,5 @@
 #include "npu_fe_bridge.h"
+#include "npu_eth_return.h"
 #include "npu_tunnel.h"
 #include "npu_platform.h"
 #include <stdbool.h>
@@ -10,6 +11,9 @@
 #ifndef NPU_CT_FE_SOURCE_PORT
 #define NPU_CT_FE_SOURCE_PORT 24u
 #endif
+#ifndef NPU_CT_FE_PON_GENERIC
+#define NPU_CT_FE_PON_GENERIC 0
+#endif
 #ifndef NPU_CT_FE_MAX_FRAME
 #define NPU_CT_FE_MAX_FRAME 1518u
 #endif
@@ -20,6 +24,13 @@ const uint32_t npu_ct_fe_generic_profile = NPU_CT_FE_GENERIC;
 const struct npu_fe_fallback_config npu_fe_fallback_config = {
     NPU_CT_FE_SOURCE_PORT, 14u, NPU_CT_FE_MAX_FRAME, 8u, 1u
 };
+/* Separate profile preserves the source-specific validation contract. */
+#if NPU_CT_FE_PON_GENERIC
+const uint32_t npu_ct_fe_pon_generic_profile = 1u;
+static const struct npu_fe_fallback_config npu_fe_pon_fallback_config = {
+    2u, 14u, NPU_CT_FE_MAX_FRAME, 8u, 1u
+};
+#endif
 #define BRIDGE_RX_STATUS 0x1ec1206cu
 #define BRIDGE_RX_FIFO 0x1ec120f0u
 #define BRIDGE_TX_COMMAND 0x1ec121e0u
@@ -197,6 +208,17 @@ volatile struct npu_fe_capture npu_fe_last_capture;
 volatile struct npu_fe_completion npu_fe_completion;
 volatile struct npu_fe_control npu_fe_control;
 volatile struct npu_fe_fault_latch npu_fe_fault_latch;
+#if NPU_CT_FE_PIPELINE
+const uint32_t npu_ct_fe_pipeline_profile = 1u;
+static struct npu_fe_pipe_entry fe_pipe[NPU_FE_PIPE_DEPTH];
+static uint32_t fe_pipe_cmd_cursor;
+static uint32_t fe_pipe_pkt_cursor;
+static uint32_t fe_pipe_cursors_synced;
+volatile struct npu_fe_pipeline_stats npu_fe_pipeline_stats;
+#endif
+#if NPU_CT_FE_PON_AUTH
+const uint32_t npu_ct_fe_pon_auth_profile = 1u;
+#endif
 
 static uint32_t fe_be16(uintptr_t address)
 {
@@ -307,6 +329,102 @@ static int fe_runtime_fault(uint32_t reason, uint32_t tick)
     return -1;
 }
 
+#if NPU_CT_FE_PIPELINE
+static void fe_pipe_sync_cursors(void)
+{
+    if (!fe_pipe_cursors_synced) {
+        fe_pipe_cmd_cursor = npu_mmio_read32(CHANNEL_RXCMD_OUT);
+        fe_pipe_pkt_cursor = npu_mmio_read32(CHANNEL_RXMBI_OUT);
+        fe_pipe_cursors_synced = 1u;
+    }
+}
+
+static int fe_pipe_reap(uint32_t ticks_10ms)
+{
+    while (npu_fe_pipeline_stats.depth != 0u) {
+        uint32_t idx = npu_fe_pipeline_stats.head;
+        struct npu_fe_pipe_entry *e = &fe_pipe[idx];
+        uint32_t cur_cmd = npu_mmio_read32(CHANNEL_RXCMD_OUT);
+        uint32_t cur_pkt = npu_mmio_read32(CHANNEL_RXMBI_OUT);
+        uint32_t rem_cmd = e->target_cmd - cur_cmd;
+        uint32_t rem_pkt = e->target_pkt - cur_pkt;
+        /* Signed-half wrap check: delta <= 0x80000000 means not yet reached unless 0. */
+        int cmd_done = (rem_cmd == 0u) || (rem_cmd > 0x80000000u);
+        int pkt_done = (rem_pkt == 0u) || (rem_pkt > 0x80000000u);
+        /* Overrun check against total outstanding targets at tail. */
+        uint32_t tail_rem_cmd = fe_pipe_cmd_cursor - cur_cmd;
+        uint32_t tail_rem_pkt = fe_pipe_pkt_cursor - cur_pkt;
+        if (tail_rem_cmd > 0x80000000u)
+            return fe_runtime_fault(NPU_FE_FAULT_COMMAND_OVERRUN, ticks_10ms);
+        if (tail_rem_pkt > 0x80000000u)
+            return fe_runtime_fault(NPU_FE_FAULT_PACKET_OVERRUN, ticks_10ms);
+        if (!cmd_done || !pkt_done) {
+            if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS) {
+                fe_wait_start_tick = e->start_tick;
+                fe_runtime_owner.frame_bytes = e->frame_bytes;
+                return fe_runtime_fault(!cmd_done ? NPU_FE_FAULT_WAIT_COMMAND :
+                                        NPU_FE_FAULT_WAIT_PACKET, ticks_10ms);
+            }
+            return 0;
+        }
+        /* When draining to empty and owner has no staged command, verify TXCMD slots returned to 8. */
+        if (npu_fe_pipeline_stats.depth == 1u &&
+            fe_runtime_owner.phase == NPU_FE_EMPTY &&
+            ((npu_mmio_read32(BRIDGE_RX_STATUS) >> 8u) & 255u) != 8u) {
+            if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS)
+                return fe_runtime_fault(NPU_FE_FAULT_WAIT_SLOTS, ticks_10ms);
+            return 0;
+        }
+#if NPU_CT_FE_NATIVE
+        if (e->native_pair) {
+            if (npu_native_fe_complete_pair(e->native_pair)) {
+                if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS)
+                    return fe_runtime_fault(NPU_FE_FAULT_WAIT_NATIVE_LOCK, ticks_10ms);
+                return 0;
+            }
+            e->native_pair = 0u;
+        }
+#endif
+#if NPU_CT_FE_AUTH
+        if (e->auth_slot) {
+            int auth_res = npu_fe_auth_complete_slot(e->auth_slot);
+            if (auth_res == -11) {
+                if ((uint32_t)(ticks_10ms - e->start_tick) >= FE_WAIT_TIMEOUT_TICKS)
+                    return fe_runtime_fault(NPU_FE_FAULT_WAIT_NATIVE_LOCK, ticks_10ms);
+                return 0;
+            }
+            if (auth_res)
+                return fe_runtime_fault(NPU_FE_FAULT_AUTH_COMPLETE, ticks_10ms);
+            e->auth_slot = 0u;
+        }
+#endif
+#if NPU_CT_ETH_RETURN
+        if (e->flags & 1u) {
+            if (npu_er_complete())
+                return fe_runtime_fault(NPU_FE_FAULT_AUTH_COMPLETE, ticks_10ms);
+            e->flags &= ~1u;
+        }
+#endif
+        npu_io_fence();
+        ++npu_fe_completion.completed;
+        if (!e->expected_packets)
+            ++npu_fe_completion.dropped;
+        ++npu_fe_pipeline_stats.retired;
+        npu_fe_pipeline_stats.head = (idx + 1u) & (NPU_FE_PIPE_DEPTH - 1u);
+        --npu_fe_pipeline_stats.depth;
+        npu_fe_completion.inflight = npu_fe_pipeline_stats.depth;
+    }
+    return 0;
+}
+
+static uint32_t fe_pipe_staged_cmds;
+static uint32_t fe_pipe_staged_pkts;
+static uint32_t fe_pipe_staged_packet;
+static uint16_t fe_pipe_staged_bytes;
+static uint32_t fe_pipe_staged_valid;
+#endif
+
+#if !NPU_CT_FE_PIPELINE
 static void fe_completion_begin(uint32_t ticks_10ms)
 {
     npu_fe_completion.channel_command_start = npu_mmio_read32(CHANNEL_RXCMD_OUT);
@@ -360,6 +478,17 @@ static int fe_completion_poll(uint32_t ticks_10ms)
     if (npu_native_fe_complete())
         return fe_completion_retry(ticks_10ms, NPU_FE_FAULT_WAIT_NATIVE_LOCK);
 #endif
+#if NPU_CT_FE_AUTH
+    int auth_result = npu_fe_auth_complete();
+    if (auth_result == -11)
+        return fe_completion_retry(ticks_10ms, NPU_FE_FAULT_WAIT_NATIVE_LOCK);
+    if (auth_result)
+        return fe_runtime_fault(NPU_FE_FAULT_AUTH_COMPLETE, ticks_10ms);
+#endif
+#if NPU_CT_ETH_RETURN
+    if (npu_er_complete())
+        return fe_runtime_fault(NPU_FE_FAULT_AUTH_COMPLETE, ticks_10ms);
+#endif
     npu_io_fence();
     ++npu_fe_completion.completed;
     if (!expected_packets)
@@ -368,6 +497,7 @@ static int fe_completion_poll(uint32_t ticks_10ms)
     fe_runtime_owner.phase = NPU_FE_EMPTY;
     return 0;
 }
+#endif
 
 int npu_fe_fallback_enable(uint32_t enable)
 {
@@ -431,12 +561,22 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
     }
     if (fe_runtime_owner.phase == NPU_FE_FAULT)
         return -1;
+#if NPU_CT_FE_PIPELINE
+    fe_pipe_sync_cursors();
+    if (fe_pipe_reap(ticks_10ms) < 0)
+        return -1;
+#else
     if (fe_runtime_owner.phase == NPU_FE_WAIT)
         return fe_completion_poll(ticks_10ms);
+#endif
     if (fe_runtime_owner.phase == NPU_FE_EMPTY) {
         if (!npu_fe_control.enabled) {
             if (npu_fe_control.quiesced)
                 return 0;
+#if NPU_CT_FE_PIPELINE
+            if (npu_fe_pipeline_stats.depth != 0u)
+                return NPU_TUNNEL_RETRY;
+#endif
             uint32_t status = npu_mmio_read32(BRIDGE_RX_STATUS);
             if (!(status & 255u) && ((status >> 8u) & 255u) == 8u &&
                 npu_mmio_read32(POOL_FREE) == fe_pool_initial_free) {
@@ -452,6 +592,12 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
             }
         }
         fe_quiet = 0u;
+#if NPU_CT_FE_PIPELINE
+        /* Respect bounded pipeline depth and free TXCMD slots; keep draining
+         * incoming packets even while earlier frames are awaiting RXMBI. */
+        if (npu_fe_pipeline_stats.depth >= NPU_FE_PIPE_DEPTH)
+            return NPU_TUNNEL_RETRY;
+#endif
         int result;
 #if NPU_CT_FE_NATIVE
         result = npu_native_fe_take(&fe_runtime_owner);
@@ -465,19 +611,47 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
         fe_capture();
     }
     if (fe_runtime_owner.phase == NPU_FE_HELD) {
+#if NPU_CT_ETH_RETURN
+        if (npu_er_active()) goto cpu_return;
+#endif
         uint32_t tx[8];
-        int decision = npu_fe_fallback_policy(&fe_runtime_owner, &npu_fe_fallback_config, tx);
+        const struct npu_fe_fallback_config *config = &npu_fe_fallback_config;
+#if NPU_CT_FE_PON_GENERIC
+        if ((fe_runtime_owner.rx_descriptor[6] & 31u) == 2u)
+            config = &npu_fe_pon_fallback_config;
+#endif
+        int decision = npu_fe_fallback_policy(&fe_runtime_owner, config, tx);
         if (decision < 0)
             return fe_runtime_fault(NPU_FE_FAULT_POLICY, ticks_10ms);
         int result;
         if (!decision) {
+#if NPU_CT_ETH_RETURN
+            goto cpu_return;
+#else
             npu_fe_control.stop_requested = 1u;
             result = npu_fe_owner_drop(&fe_runtime_owner);
+#endif
         } else {
 #if NPU_CT_FE_NATIVE
             if (npu_native_fe_route(fe_runtime_owner.packet + 32u,
                                     fe_runtime_owner.frame_bytes, tx) < 0)
                 return NPU_TUNNEL_RETRY;
+#endif
+#if NPU_CT_FE_AUTH
+            int auth_result = npu_fe_auth_route(&fe_runtime_owner, tx);
+            if (auth_result == -11)
+                return NPU_TUNNEL_RETRY;
+            if (auth_result != 1) {
+#if NPU_CT_ETH_RETURN
+                goto cpu_return;
+#else
+                /* Preserve the owner/token until a verified CPU reinjection
+                 * ABI is available; host closes every FE producer on fault. */
+                for (uint32_t i = 0; i < 8; ++i)
+                    fe_runtime_owner.tx_descriptor[i] = tx[i];
+                return fe_runtime_fault(NPU_FE_FAULT_AUTH_REJECT, ticks_10ms);
+#endif
+            }
 #endif
             /* IPv4 can inherit bits 22:20 from a reused IPv6 UNB row.
              * Clear them on generic reinjection after native routing. */
@@ -485,10 +659,82 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
                 tx[5] &= ~0x00700000u;
             result = npu_fe_owner_forward(&fe_runtime_owner, tx);
         }
+#if NPU_CT_ETH_RETURN
+        goto decision_done;
+cpu_return:
+        for (uint32_t i = 0; i < 8; ++i)
+            fe_runtime_owner.tx_descriptor[i] = fe_runtime_owner.rx_descriptor[i];
+        result = npu_er_route(&fe_runtime_owner);
+        if (result < 0)
+            return fe_runtime_fault(NPU_FE_FAULT_AUTH_REJECT, ticks_10ms);
+        if (!result) return NPU_TUNNEL_RETRY;
+        result = npu_fe_owner_drop(&fe_runtime_owner);
+decision_done:
+#endif
         if (result)
             return result;
+#if !NPU_CT_FE_PIPELINE
         fe_completion_begin(ticks_10ms);
+#endif
     }
+#if NPU_CT_FE_PIPELINE
+    /* Latch metadata once when transitioning out of decision (before PAD clears packet). */
+    if (!fe_pipe_staged_valid &&
+        (fe_runtime_owner.phase == NPU_FE_FORWARD || fe_runtime_owner.phase == NPU_FE_DROP)) {
+        uint32_t sub_dropping = (fe_runtime_owner.phase == NPU_FE_DROP);
+        fe_pipe_staged_cmds = (!sub_dropping && fe_runtime_owner.frame_bytes < 72u) ? 2u : 1u;
+        fe_pipe_staged_pkts = sub_dropping ? 0u : 1u;
+        fe_pipe_staged_packet = fe_runtime_owner.packet;
+        fe_pipe_staged_bytes = (uint16_t)fe_runtime_owner.frame_bytes;
+        fe_pipe_staged_valid = 1u;
+    }
+    int result = npu_fe_owner_step(&fe_runtime_owner);
+    if (result < 0)
+        return fe_runtime_fault(NPU_FE_FAULT_STEP, ticks_10ms);
+    if (fe_runtime_owner.phase == NPU_FE_EMPTY && fe_pipe_staged_valid) {
+        uint32_t slot = npu_fe_pipeline_stats.tail;
+        struct npu_fe_pipe_entry *e = &fe_pipe[slot];
+        e->start_tick = ticks_10ms;
+        fe_pipe_cmd_cursor += fe_pipe_staged_cmds;
+        fe_pipe_pkt_cursor += fe_pipe_staged_pkts;
+        e->target_cmd = fe_pipe_cmd_cursor;
+        e->target_pkt = fe_pipe_pkt_cursor;
+        e->expected_packets = (uint8_t)fe_pipe_staged_pkts;
+        e->packet = fe_pipe_staged_packet;
+        e->frame_bytes = fe_pipe_staged_bytes;
+        fe_pipe_staged_valid = 0u;
+        e->native_pair = 0u;
+        e->auth_slot = 0u;
+        e->flags = 0u;
+#if NPU_CT_FE_NATIVE
+        uint32_t npair = npu_native_fe_take_pair();
+        if (npair == 0xffffffffu)
+            return fe_runtime_fault(NPU_FE_FAULT_WAIT_NATIVE_LOCK, ticks_10ms);
+        e->native_pair = (uint8_t)npair;
+#endif
+#if NPU_CT_FE_AUTH
+        uint32_t aslot = npu_fe_auth_take_slot();
+        if (aslot == 0xffffffffu)
+            return fe_runtime_fault(NPU_FE_FAULT_AUTH_COMPLETE, ticks_10ms);
+        e->auth_slot = (uint8_t)aslot;
+#endif
+#if NPU_CT_ETH_RETURN
+        e->flags = npu_er_active() ? 1u : 0u;
+#endif
+        npu_fe_pipeline_stats.tail = (slot + 1u) & (NPU_FE_PIPE_DEPTH - 1u);
+        ++npu_fe_pipeline_stats.depth;
+        if (npu_fe_pipeline_stats.depth > npu_fe_pipeline_stats.max_depth)
+            npu_fe_pipeline_stats.max_depth = npu_fe_pipeline_stats.depth;
+        ++npu_fe_pipeline_stats.pipelined_submits;
+        ++npu_fe_completion.submitted;
+        npu_io_fence();
+        npu_fe_completion.inflight = npu_fe_pipeline_stats.depth;
+        if (fe_pipe_reap(ticks_10ms) < 0)
+            return -1;
+        return npu_fe_pipeline_stats.depth ? NPU_TUNNEL_RETRY : 0;
+    }
+    return result;
+#else
     int result = npu_fe_owner_step(&fe_runtime_owner);
     if (result < 0)
         return fe_runtime_fault(NPU_FE_FAULT_STEP, ticks_10ms);
@@ -497,5 +743,6 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
         return fe_completion_poll(ticks_10ms);
     }
     return result;
+#endif
 }
 #endif

@@ -483,7 +483,10 @@ int npu_native_fe_take(struct npu_fe_owner *owner)
         state->fe_stamp_epoch = 0u;
         state->fe_stamp_generation[0] = 0u;
         state->fe_stamp_generation[1] = 0u;
-        if (state->fe_armed && !state->fe_quarantine && !state->endpoints[NATIVE_LAN1_ENDPOINT].blocked) {
+        /* Shared FE FIFO also carries routed PON packets. Only LAN1 gets a
+         * native permission stamp; quarantine still counts all queued tokens. */
+        if ((owner->rx_descriptor[6] & 31u) == 24u && state->fe_armed &&
+            !state->fe_quarantine && !state->endpoints[NATIVE_LAN1_ENDPOINT].blocked) {
             state->fe_stamp_epoch = state->fe_epoch;
             state->fe_stamp_generation[0] = state->fe_generation[0];
             state->fe_stamp_generation[1] = state->fe_generation[1];
@@ -503,7 +506,7 @@ int npu_native_fe_route(uintptr_t ethernet, uint32_t bytes, uint32_t tx[8])
         return -11;
     struct native_state *state = native_state;
     int result = 0;
-    if (!state)
+    if (!state || (tx[6] & 31u) != 24u)
         goto out;
     /* An allocator retry after a match keeps the original pair reference;
      * revoke waits until this already-admitted frame finishes assembly. */
@@ -569,6 +572,41 @@ int npu_native_fe_complete(void)
     native_unlock(lock);
     return 0;
 }
+#if NPU_CT_FE_PIPELINE
+uint32_t npu_native_fe_take_pair(void)
+{
+    uint32_t granted;
+    uintptr_t lock = native_lock(&granted);
+    if (!granted)
+        return 0xffffffffu;
+    uint32_t pair_idx = 0u;
+    struct native_state *state = native_state;
+    if (state) {
+        pair_idx = state->fe_pair;
+        state->fe_pair = 0u;
+        state->fe_stamp_epoch = 0u;
+    }
+    native_unlock(lock);
+    return pair_idx;
+}
+int npu_native_fe_complete_pair(uint32_t pair_index)
+{
+    if (!pair_index)
+        return 0;
+    uint32_t granted;
+    uintptr_t lock = native_lock(&granted);
+    if (!granted)
+        return -11;
+    struct native_state *state = native_state;
+    if (state && pair_index <= NATIVE_SLOTS) {
+        struct native_pair *pair = &state->pairs[pair_index - 1u];
+        if (pair->inflight)
+            --pair->inflight;
+    }
+    native_unlock(lock);
+    return 0;
+}
+#endif
 #endif
 
 /* Positive pair slot+1, zero miss. Caller holds pool and pair locks. */
@@ -622,6 +660,12 @@ static enum npu_wifi_rx_work_result native_completion_finish(void)
     uintptr_t lock = native_lock(&granted);
     if (!granted)
         return NPU_WIFI_RX_WORK_RETRY;
+#if NPU_CT_BANK1_GATE
+    if (!gate_completion_ready()) {
+        native_unlock(lock);
+        return NPU_WIFI_RX_WORK_RETRY;
+    }
+#endif
     if (native_completion.pair) {
         struct native_pair *pair = &native_state->pairs[native_completion.pair - 1u];
         if (pair->inflight)
@@ -629,6 +673,11 @@ static enum npu_wifi_rx_work_result native_completion_finish(void)
     }
     npu_io_fence();
     npu_mmio_write32(native_completion.done_base + NPU_WIFI_TDMA_DONE_FIFO, NPU_WIFI_TDMA_DONE_POP);
+#if NPU_CT_BANK1_GATE
+    /* Keep the gateway owner through the final FIFO pop, even after the pool
+     * buffer was freed or moved onto the host receive ring. */
+    gate_completion_retire();
+#endif
     enum npu_wifi_rx_work_result result = native_completion.result;
     native_completion.pending = 0u;
     native_completion.pair = 0u;

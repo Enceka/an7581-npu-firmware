@@ -63,6 +63,14 @@ int npu_fe_fallback_policy(const struct npu_fe_owner *owner,
                            uint32_t tx_descriptor[8]);
 int npu_fe_fallback_step(uint32_t ticks_10ms);
 int npu_fe_fallback_enable(uint32_t enable);
+#if NPU_CT_FE_AUTH
+int npu_fe_auth_route(const struct npu_fe_owner *owner, const uint32_t tx[8]);
+int npu_fe_auth_complete(void);
+#if NPU_CT_FE_PIPELINE
+int npu_fe_auth_complete_slot(uint32_t slot);
+uint32_t npu_fe_auth_take_slot(void);
+#endif
+#endif
 extern const struct npu_fe_fallback_config npu_fe_fallback_config;
 extern volatile struct npu_fe_completion npu_fe_completion;
 extern volatile struct npu_fe_control npu_fe_control;
@@ -73,7 +81,8 @@ enum npu_fe_fault_reason {
     NPU_FE_FAULT_OWNER = 1, NPU_FE_FAULT_POLICY, NPU_FE_FAULT_STEP,
     NPU_FE_FAULT_COMMAND_OVERRUN, NPU_FE_FAULT_PACKET_OVERRUN,
     NPU_FE_FAULT_WAIT_COMMAND, NPU_FE_FAULT_WAIT_PACKET,
-    NPU_FE_FAULT_WAIT_SLOTS, NPU_FE_FAULT_WAIT_NATIVE_LOCK
+    NPU_FE_FAULT_WAIT_SLOTS, NPU_FE_FAULT_WAIT_NATIVE_LOCK,
+    NPU_FE_FAULT_AUTH_REJECT, NPU_FE_FAULT_AUTH_COMPLETE
 };
 struct npu_fe_fault_latch {
     uint32_t magic, version, reason, tick, wait_start;
@@ -105,6 +114,35 @@ extern volatile struct npu_fe_capture npu_fe_last_capture;
 int npu_native_fe_take(struct npu_fe_owner *owner);
 int npu_native_fe_route(uintptr_t ethernet, uint32_t bytes, uint32_t tx[8]);
 int npu_native_fe_complete(void);
+#if NPU_CT_FE_PIPELINE
+uint32_t npu_native_fe_take_pair(void);
+int npu_native_fe_complete_pair(uint32_t pair_index);
+#endif
+#endif
+
+#if NPU_CT_FE_PIPELINE
+#define NPU_FE_PIPE_DEPTH 8u
+struct npu_fe_pipe_entry {
+    uint32_t start_tick;
+    uint32_t target_cmd;
+    uint32_t target_pkt;
+    uint32_t packet;
+    uint16_t frame_bytes;
+    uint8_t expected_packets;
+    uint8_t flags;
+    uint8_t native_pair;
+    uint8_t auth_slot;
+    uint16_t reserved;
+};
+struct npu_fe_pipeline_stats {
+    uint32_t head;
+    uint32_t tail;
+    uint32_t depth;
+    uint32_t max_depth;
+    uint32_t pipelined_submits;
+    uint32_t retired;
+};
+extern volatile struct npu_fe_pipeline_stats npu_fe_pipeline_stats;
 #endif
 
 #endif

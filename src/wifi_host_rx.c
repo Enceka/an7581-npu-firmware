@@ -1,5 +1,6 @@
 #include "npu_platform.h"
 #include "npu_wifi_host_rx.h"
+#include "npu_eth_return.h"
 
 #define HOST_RX_QUEUE0 0x1ec0d180u
 #define HOST_RX_QUEUE_STRIDE 16u
@@ -81,6 +82,21 @@ static int host_rx_copy(uint32_t source, uint32_t destination, uint32_t length)
     }
     return NPU_WIFI_HOST_RX_DMA_TIMEOUT;
 }
+
+#if NPU_CT_ETH_RETURN
+/* Runtime calls WiFi and Ethernet serially on hart3; a stalled DMA keeps the
+ * common pending latch set so neither path can reuse the channel. */
+int npu_host_dma_copy_hart3(uint32_t source, uint32_t destination, uint32_t length)
+{
+    if (npu_hart_id() != 3u || !length || length > 0xffffu) return -1;
+    return host_rx_copy(source, destination, length);
+}
+int npu_host_dma_idle(void)
+{
+    npu_io_fence();
+    return host_rx_dma_pending == 0u;
+}
+#endif
 
 static int host_rx_wait_slot(uint32_t base, uint32_t index, uintptr_t producer_register,
                              uint32_t producer, uint16_t remaining)

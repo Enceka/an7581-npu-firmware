@@ -1,0 +1,425 @@
+"""End-to-end real RV32 Unicorn verification of:
+1) 8-slot bounded FE pipeline (eliminating WAIT_PACKET backpressure deadlock)
+2) PON GDM2 (sport=2) + full 16-bit GEM/LLID authorization & Ethernet Return
+"""
+import argparse
+import hashlib
+import json
+import struct
+import sys
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parent
+sys.path.insert(0, str(TOOLS_DIR))
+
+from elftools.elf.elffile import ELFFile
+from stock_mailbox_diff import FirmwarePair, COMMAND, FIXTURE
+from fe_generic_diff import Generic, frame
+from native_fe_diff import Wired, packet
+from native_pairs_diff import SMAC, DMAC
+
+DEFAULT_STOCK_FW = Path("/Volumes/Workspace/5585f/build/stage2/zip/root/userfs/npu_rv32.bin")
+DEFAULT_STOCK_DATA = Path("/Volumes/Workspace/5585f/build/stage2/zip/root/userfs/npu_data.bin")
+DEFAULT_ELF = REPO_ROOT / "build" / "lab.elf"
+
+AUTH_MBOX_MAGIC = 0x41555431
+AUTH_MBOX_FUNC = 36
+GATE_MAGIC = 0x47415431
+GATE_FUNC = 37
+ER_MAGIC = 0x45525231
+ER_FUNC = 35
+ER_WINDOW = 0x40000000
+ER_DONE = 0x80000000
+ER_SERVICE_VALID = 0x80000000
+
+
+def build_ipv4_tcp_frame(smac, dmac, sip, dip, sport, dport, size=128):
+    assert size >= 54
+    b = bytearray(size)
+    b[0:6] = dmac
+    b[6:12] = smac
+    struct.pack_into("!H", b, 12, 0x0800)
+    ip_len = size - 14
+    b[14] = 0x45
+    b[15] = 0
+    struct.pack_into("!HHHBBH4s4s", b, 16, ip_len, 0x1234, 0x4000, 64, 6, 0, sip, dip)
+    struct.pack_into("!HHIIBBHHH", b, 34, sport, dport, 1, 1, 0x50, 0x10, 8192, 0, 0)
+    for i in range(54, size):
+        b[i] = (i * 13 + 7) & 0xFF
+    return bytes(b)
+
+
+def build_auth_rule(epoch, token, foe_row, kind, producer, endpoint, generation,
+                    smac, dmac, sip, dip, sport, dport):
+    raw = [0] * 32
+    raw[0] = 1  # NPU_AUTH_ABI
+    raw[1] = epoch
+    raw[2] = token
+    raw[3] = 1  # bank 1
+    raw[4] = foe_row
+    raw[5] = kind
+    raw[6] = producer
+    raw[7] = endpoint
+    raw[8] = generation
+    raw[9] = 4  # IPv4
+    raw[10] = 6  # TCP
+    raw[11] = struct.unpack("!I", sip)[0]
+    raw[15] = struct.unpack("!I", dip)[0]
+    raw[19] = (sport << 16) | dport
+    macs = dmac + smac
+    raw[25], raw[26], raw[27] = struct.unpack("!3I", macs)
+    return raw
+
+
+class PipelineHarness(Wired):
+    def __init__(self, pair):
+        super().__init__(pair)
+        self.er_dma = 0x40200000
+        self.er_count = 8
+        self.er_bytes = 64 + self.er_count * (64 + 2048)
+        self.r.cpu.mem_map(self.er_dma, 0x10000)
+        self.er_init_ring(epoch=1, generation=1, sport=2)
+
+    def er_init_ring(self, epoch, generation, sport):
+        buf = bytearray(self.er_bytes)
+        struct.pack_into(
+            "<16I", buf, 0,
+            ER_MAGIC, 1, epoch, self.er_count,
+            0, 0, 1, 0, 0, generation, sport, 2048, self.er_bytes, 0, 0, 0
+        )
+        for i in range(self.er_count):
+            payload_dma = self.er_dma + 64 + self.er_count * 64 + i * 2048
+            struct.pack_into("<I", buf, 64 + i * 64 + 6 * 4, payload_dma)
+        self.r.cpu.mem_write(self.er_dma, bytes(buf))
+
+    def send_auth(self, op, epoch=0, generation=0, rule=None):
+        raw = bytearray(200)
+        struct.pack_into("<2I", raw, 0, 0x10, AUTH_MBOX_FUNC)
+        words = [0] * 48
+        words[0] = AUTH_MBOX_MAGIC
+        words[1] = 1 | (op << 16)
+        words[2] = 192
+        words[3] = epoch
+        words[4] = generation
+        words[5] = 1 if op == 2 else 0
+        if rule is not None:
+            for i in range(32):
+                words[8 + i] = rule[i]
+        words[40] = 0xFFFFFF8D  # -115
+        struct.pack_into("<48I", raw, 8, *words)
+        self.r.cpu.mem_write(COMMAND, bytes(raw))
+        res = self.r.call(self.pair.symbols["npu_mbox_dispatch_shared"], COMMAND, 200, FIXTURE + 64, step_limit=150000)
+        assert res == 1
+        rep = struct.unpack("<48I", bytes(self.r.cpu.mem_read(COMMAND + 8, 192)))
+        status = struct.unpack("<i", struct.pack("<I", rep[40]))[0]
+        return status, rep
+
+    def send_er(self, op, epoch, generation, sport):
+        raw = bytearray(72)
+        struct.pack_into(
+            "<10I", raw, 0,
+            0x10, ER_FUNC, ER_MAGIC, 1 | (op << 16),
+            self.er_dma, self.er_bytes, epoch, self.er_count, sport, generation
+        )
+        struct.pack_into("<i", raw, 40, -115)
+        self.r.cpu.mem_write(COMMAND, bytes(raw))
+        res = self.r.call(self.pair.symbols["npu_mbox_dispatch_shared"], COMMAND, 72, FIXTURE + 64, step_limit=150000)
+        assert res == 1
+        rep = struct.unpack("<i4I", bytes(self.r.cpu.mem_read(COMMAND + 40, 20)))
+        return rep
+
+    def send_gate(self, op, epoch=0, generation=0, open_mask=0):
+        raw = bytearray(136)
+        struct.pack_into("<2I", raw, 0, 0x10, GATE_FUNC)
+        words = [0] * 32
+        words[0] = GATE_MAGIC
+        words[1] = 1 | (op << 16)
+        words[2] = 128
+        words[3] = epoch
+        words[4] = generation
+        words[5] = open_mask
+        words[8] = 0xFFFFFF8D
+        struct.pack_into("<32I", raw, 8, *words)
+        self.r.cpu.mem_write(COMMAND, bytes(raw))
+        res = self.r.call(self.pair.symbols["npu_mbox_dispatch_shared"], COMMAND, 136, FIXTURE + 64, step_limit=150000)
+        assert res == 1
+        rep = struct.unpack("<32I", bytes(self.r.cpu.mem_read(COMMAND + 8, 128)))
+        status = struct.unpack("<i", struct.pack("<I", rep[8]))[0]
+        return status, rep
+
+    def inject_pon(self, payload, gem):
+        """Inject a GDM2 (sport=2) PON packet with 16-bit GEM in word4 bits[29:14]."""
+        desc = [
+            len(payload) & 0xFFFF,
+            0x00D80000,
+            7,
+            0,
+            ((gem & 0xFFFF) << 14) | 0x3800,
+            0x60800000,
+            0xFFFFFF00 | 2,  # sport = 2 (GDM2 PON)
+            0x000781FF,
+        ]
+        # Allocate a slot from Generic's pool using Generic.inject then patch descriptor
+        self.inject(payload, source=2)
+        slot_addr = self.rx[-1] | 0x20000000
+        self.r.cpu.mem_write(slot_addr, struct.pack("<8I", *desc))
+        return slot_addr
+
+    def pipe_stats(self):
+        return struct.unpack(
+            "<6I", bytes(self.r.cpu.mem_read(self.pair.symbols["npu_fe_pipeline_stats"], 24))
+        )
+
+    def run_hart3_er_service(self):
+        old_hart = self.r.hart
+        self.r.hart = 3
+        self.r.call(self.pair.symbols["npu_er_service"], step_limit=150000)
+        self.r.hart = old_hart
+
+
+def test_pipeline_backpressure(pair):
+    """Prove 8-slot pipeline drains BRIDGE_RX_FIFO even while RXMBI lags behind,
+    eliminating the WAIT_PACKET deadlock when PSE shared buffer pressure occurs."""
+    t = PipelineHarness(pair)
+    t.arm(epoch=1, generation=1)
+    assert t.command(1) == (0, 63)
+
+    # Inject 8 back-to-back 1514B LAN1 native packets while RXMBI does NOT emit yet!
+    for i in range(8):
+        payload = packet(4, tcp=True, size=1514)
+        t.inject(payload)
+
+    # Step 8 times: each step pops one frame from RX FIFO and submits to TXCMD
+    # WITHOUT stalling on RXMBI_OUT!
+    for i in range(8):
+        r = t.step()
+        assert r == 1, f"step {i} returned {r}"
+        # Hardware consumes TXCMD immediately, but RXMBI_OUT lags behind (0 emitted!)
+        t.consume()
+
+    head, tail, depth, max_depth, submits, retired = t.pipe_stats()
+    assert depth == 8 and max_depth == 8 and submits == 8 and retired == 0
+    assert len(t.rx) == 0, "All 8 input frames drained from RX FIFO despite RXMBI lag!"
+
+    # Verify native pair inflight ref count == 8
+    state = t.word("native_state")
+    pair_inflight = int.from_bytes(t.r.cpu.mem_read(state + 56, 4), "little")
+    assert pair_inflight == 8, f"expected 8 inflight native refs, got {pair_inflight}"
+
+    # Inject a 9th packet: pipeline is full (depth=8), so it stays queued safely
+    t.inject(packet(4, tcp=True, size=1514))
+    assert t.step() == 1
+    assert len(t.rx) == 1
+    assert t.pipe_stats()[2] == 8
+
+    # Now emit 3 packets at RXMBI -> 3 oldest slots retire, 9th packet enters!
+    for _ in range(3):
+        t.emit()
+    assert t.step() == 1
+    t.consume()
+    head, tail, depth, max_depth, submits, retired = t.pipe_stats()
+    assert retired == 3 and submits == 9 and depth == 6
+    assert len(t.rx) == 0
+
+    # Emit remaining 6 packets -> pipeline drains to 0, native refs return to 0!
+    for _ in range(6):
+        t.emit()
+    assert t.step() == 0
+    head, tail, depth, max_depth, submits, retired = t.pipe_stats()
+    assert depth == 0 and retired == 9 and submits == 9
+    pair_inflight = int.from_bytes(t.r.cpu.mem_read(state + 56, 4), "little")
+    assert pair_inflight == 0
+    assert t.completion()[0] == 0 and t.completion()[7] == 9
+
+    # Also test mixed short frame (<72B, 2 commands) + normal frame in pipeline
+    short_pkt = packet(4, tcp=True, size=60)
+    t.inject(short_pkt)
+    t.inject(packet(4, tcp=True, size=1514))
+    assert t.step() == 1  # op0 submitted, now in PAD
+    t.consume()
+    assert t.step() == 1  # op5 pad submitted -> slot 0 queued (2 cmds, 1 pkt)
+    t.consume()
+    assert t.step() == 1  # 2nd frame submitted -> slot 1 queued (1 cmd, 1 pkt)
+    t.consume()
+    assert t.pipe_stats()[2] == 2
+    t.emit()
+    t.emit()
+    assert t.step() == 0
+    assert t.pipe_stats()[2] == 0 and t.completion()[7] == 11
+
+    return {
+        "max_pipeline_depth": max_depth,
+        "total_submitted": int(t.completion()[6]),
+        "total_completed": int(t.completion()[7]),
+        "native_inflight_after_drain": pair_inflight,
+        "short_pad_pipelined": True,
+    }
+
+
+def test_pipeline_watchdog_and_quiesce(pair):
+    """Verify watchdog timeout still fires on stuck oldest frame and quiesce waits for full drain."""
+    t = PipelineHarness(pair)
+    t.arm(epoch=1, generation=1)
+    assert t.command(1) == (0, 63)
+
+    # 1) Quiesce while 2 frames are in flight must stay unquiesced until both finish
+    t.inject(packet(4, tcp=True, size=1514))
+    t.inject(packet(4, tcp=True, size=1514))
+    t.step(); t.consume()
+    t.step(); t.consume()
+    assert t.pipe_stats()[2] == 2
+    # Request quiesce (epoch=2) -> must return -11 (EAGAIN) while depth > 0
+    assert t.command(5, epoch=2, generation=1) == (-11, 63)
+    t.emit()
+    t.step()
+    assert t.pipe_stats()[2] == 1
+    assert t.command(5, epoch=2, generation=1) == (-11, 63)
+    t.emit()
+    for _ in range(4):
+        t.step()
+    assert t.pipe_stats()[2] == 0
+    assert t.command(5, epoch=2, generation=1) == (0, 63)
+
+    # 2) Watchdog timeout on stuck RXMBI in pipeline mode
+    t2 = PipelineHarness(pair)
+    t2.arm(epoch=1, generation=1)
+    assert t2.command(1) == (0, 63)
+    t2.tick = 0xFFFFFFF0
+    t2.inject(packet(4, tcp=True, size=1514))
+    t2.step()
+    t2.consume()
+    t2.tick = (0xFFFFFFF0 + 99) & 0xFFFFFFFF
+    assert t2.step() == 0  # not timed out yet
+    t2.tick = (0xFFFFFFF0 + 100) & 0xFFFFFFFF
+    assert t2.step() == 0xFFFFFFFF  # fault!
+    latch = struct.unpack("<36I", bytes(t2.r.cpu.mem_read(pair.symbols["npu_fe_fault_latch"], 144)))
+    assert latch[0] == 0x464C5431 and latch[2] == 7  # NPU_FE_FAULT_WAIT_PACKET
+    assert t2.control()[2] == 1  # stop_requested
+    return {"quiesce_blocked_until_drain": True, "watchdog_reason": latch[2], "wrap_tick_tested": True}
+
+
+def test_pon_16bit_gem_isolation_and_er(pair):
+    """Verify GDM2 (sport=2) + 16-bit GEM/LLID authorization, cross-GEM isolation,
+    and Ethernet Return tagging with ER_SERVICE_VALID | gem."""
+    t = PipelineHarness(pair)
+    # Quiesce channel 7 first so we can configure auth/ER/gate for PON (sport=2)
+    assert t.command(5, epoch=1, generation=1) == (-11, 63)
+    for _ in range(4):
+        t.step()
+    assert t.command(5, epoch=1, generation=1) == (0, 63)
+
+    # Bind ER ring for PON (sport=2)
+    t.er_init_ring(epoch=1, generation=1, sport=2)
+    er_rep = t.send_er(op=1, epoch=1, generation=1, sport=2)  # ER_BIND
+    assert er_rep[0] == 0, f"ER_BIND PON failed: {er_rep}"
+
+    # Configure bank1 gate CLOSE -> QUIET
+    st, _ = t.send_gate(op=1, epoch=1, generation=1)  # GATE_CLOSE
+    assert st == 0
+    st, _ = t.send_gate(op=2, epoch=1, generation=1)  # GATE_QUIET
+    assert st == 0
+
+    # Configure auth table for epoch=1, generation=1 with multiple 16-bit GEMs
+    st, _ = t.send_auth(op=1, epoch=1, generation=1)  # BEGIN
+    assert st == 0
+
+    gem_cases = [0, 1, 255, 256, 4095, 0x8000, 0xFFFF]
+    sip_base = b"\x0a\x14\x00"
+    dip_base = b"\xc0\xa8\x01"
+    for idx, gem in enumerate(gem_cases):
+        sip = sip_base + bytes([idx + 1])
+        dip = dip_base + bytes([100 + idx])
+        rule = build_auth_rule(
+            epoch=1, token=100 + idx, foe_row=10 + idx,
+            kind=4, producer=2, endpoint=gem, generation=1,
+            smac=SMAC, dmac=DMAC, sip=sip, dip=dip, sport=40000 + idx, dport=443
+        )
+        st, _ = t.send_auth(op=2, epoch=1, generation=1, rule=rule)
+        assert st == 0, f"AUTH ADD failed for GEM={gem}: {st}"
+
+    st, _ = t.send_auth(op=3, epoch=1, generation=1)  # ARM
+    assert st == 0
+
+    # Re-arm FE native channel and OPEN gate
+    assert t.command(6, epoch=1, generation=1) == (-11, 63)
+    t.step()
+    assert t.command(6, epoch=1, generation=1) == (0, 63)
+    st, _ = t.send_gate(op=3, epoch=1, generation=1, open_mask=1)  # GATE_OPEN
+    assert st == 0
+
+    # 1) Authorized PON frames across all 16-bit GEM boundaries -> must forward to PPE1 (PSE8)
+    admitted_gems = []
+    for idx, gem in enumerate(gem_cases):
+        sip = sip_base + bytes([idx + 1])
+        dip = dip_base + bytes([100 + idx])
+        pkt = build_ipv4_tcp_frame(SMAC, DMAC, sip, dip, 40000 + idx, 443, size=128)
+        slot_addr = t.inject_pon(pkt, gem=gem)
+        assert t.step() == 1
+        t.consume()
+        tx_desc = struct.unpack("<8I", bytes(t.r.cpu.mem_read(slot_addr, 32)))
+        assert (tx_desc[5] >> 28) == 8, f"GEM={gem} should reinject to PSE8, got {tx_desc[5]:#x}"
+        assert ((tx_desc[4] >> 14) & 0xFFFF) == gem, "GEM bits in tx_desc[4] must be preserved"
+        t.emit()
+        assert t.step() == 0
+        admitted_gems.append(gem)
+
+    # 2) Cross-GEM isolation: exact same 5-tuple as GEM=0xFFFF, but arriving on GEM=0xFFFE
+    # Must NOT be admitted to PPE1; must route via Ethernet Return with ER_SERVICE_VALID | 0xFFFE!
+    spoof_gem = 0xFFFE
+    sip = sip_base + bytes([len(gem_cases)])
+    dip = dip_base + bytes([100 + len(gem_cases) - 1])
+    spoof_pkt = build_ipv4_tcp_frame(SMAC, DMAC, sip, dip, 40000 + len(gem_cases) - 1, 443, size=128)
+    t.inject_pon(spoof_pkt, gem=spoof_gem)
+    assert t.step() == 1  # hart7 queues ER request
+    t.run_hart3_er_service()  # hart3 copies frame to host ER ring with ER_SERVICE_VALID | gem
+    assert t.step() == 1  # hart7 submits op2 drop and enters pipeline
+    t.consume()
+    assert t.step() == 0  # drop has expected_packets=0, retires immediately!
+
+    # Inspect host ER ring slot 0
+    er_ctrl = struct.unpack("<16I", bytes(t.r.cpu.mem_read(t.er_dma, 64)))
+    assert er_ctrl[4] == 1, f"expected ER producer=1, got {er_ctrl[4]}"
+    er_desc = struct.unpack("<16I", bytes(t.r.cpu.mem_read(t.er_dma + 64, 64)))
+    assert er_desc[0] == (ER_DONE | len(spoof_pkt))
+    assert er_desc[3] == 2  # ER_PON
+    assert er_desc[5] == (ER_SERVICE_VALID | spoof_gem), f"ER service word mismatch: {er_desc[5]:#x}"
+    payload_dma = er_desc[6]
+    returned_bytes = bytes(t.r.cpu.mem_read(payload_dma, len(spoof_pkt)))
+    assert returned_bytes == spoof_pkt
+
+    return {
+        "admitted_16bit_gems": admitted_gems,
+        "cross_gem_rejected_to_er": True,
+        "er_sport": er_desc[3],
+        "er_service_word": hex(er_desc[5]),
+        "er_payload_exact_match": True,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Verify FE 8-slot pipeline and PON 16-bit GEM auth")
+    parser.add_argument("--firmware", type=Path, default=DEFAULT_STOCK_FW)
+    parser.add_argument("--data", type=Path, default=DEFAULT_STOCK_DATA)
+    parser.add_argument("--elf", type=Path, default=DEFAULT_ELF)
+    parser.add_argument("--output", type=Path, default=None)
+    args = parser.parse_args()
+    with args.elf.open("rb") as f:
+        pair = FirmwarePair(args.firmware.read_bytes(), args.data.read_bytes(), ELFFile(f))
+    res_pipe = test_pipeline_backpressure(pair)
+    res_wdog = test_pipeline_watchdog_and_quiesce(pair)
+    res_pon = test_pon_16bit_gem_isolation_and_er(pair)
+    out = {
+        "passed": True,
+        "elf_sha256": hashlib.sha256(args.elf.read_bytes()).hexdigest(),
+        "pipeline_backpressure": res_pipe,
+        "pipeline_watchdog_and_quiesce": res_wdog,
+        "pon_16bit_gem_isolation": res_pon,
+    }
+    if args.output is not None:
+        args.output.write_text(json.dumps(out, indent=2) + "\n")
+    print(json.dumps(out, indent=2))
+
+
+if __name__ == "__main__":
+    main()
