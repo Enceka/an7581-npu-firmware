@@ -598,3 +598,33 @@ first completion, retains the ninth in the FIFO, and accepts it once one
 RXMBI arrives. All nine are then released exactly once. RXMBI timing and
 the contents of the eight trailing frames are modeled; repeat the LAN1
 test on the board to measure throughput and hardware completion timing.
+
+## Ordinary IFC RAM throughput comparison (2026-11-26)
+
+Mac LAN1 to the same 5 GHz phone, IPv4 TCP P1, 20 s, omit 0, MSS 1448.
+Each run had both directed L2B rows bound during traffic and kept the same
+native policy generation without CPU fallback. Values are receiver Mbit/s.
+
+| RAM firmware | LAN1 to phone, three runs | Mean | Phone to LAN1, three runs | Mean |
+| --- | --- | ---: | --- | ---: |
+| `42c6d3e` pipeline | 1199.948, 1261.512, 1257.704 | 1239.721 | 781.447, 788.973, 746.098 | 772.173 |
+| `2f72486` word capture | 1338.146, 1405.754, 1433.934 | 1392.611 | 754.279, 713.681, 711.835 | 726.598 |
+
+The word-copy profile cut the number of loads and stores for a full FE
+snapshot from 96 each to 24 each. The forward mean rose 12.3% in this
+two-boot comparison and the reverse mean fell 5.9%. The active snapshots
+recorded 1921.5 to 2401.9 Mbit/s AP TX PHY and varying retransmissions.
+The three-run 1650 Mbit/s forward gate remains open. At the last word-copy
+sample, submitted and completed were both 7,248,811, with zero inflight,
+faults and drops, and a peak queue depth of one.
+
+On `42c6d3e`, Mac Wi-Fi to phone (same radio, direct native bridge) averaged
+633.836 Mbit/s; phone to Mac Wi-Fi averaged 563.755 over three runs each.
+With native rows removed, the historical routed IPv4 hairpin test measured
+1343.192 / 667.713 Mbit/s on the same boot, with bound IPv4 five-tuples
+and conntrack HW_OFFLOAD in both directions. Its temporary NAT table was
+removed. The earlier routed reference remains 1653.214 / 1046.006 Mbit/s.
+
+Raw measurements: `ordinary-pipeline-abi3/{board-lan-p1,board-wlan-p1}`
+and `ordinary-pipeline-wordcap/{board-lan-p1,board-samples}` under the
+2026-11-26 private PON trial, plus `abi3-pipe-phone-nat-control-1795702233482086000`.
