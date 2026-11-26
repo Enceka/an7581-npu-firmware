@@ -674,3 +674,22 @@ zero full-FIFO batches, Wi-Fi HTTPS 200. WLAN `tx_stats` before/after each
 interval recorded 40 to 214 BA misses and 376,710 to 478,940 successful
 single-user MPDUs on the entire 5 GHz radio. These counters include other
 stations. Raw results and radio snapshots are in `ordinary-pipeline-macwords/`.
+
+`c865c35` checks the FE receive count before acquiring semaphore 27. In
+the RV32 idle trace, 16 empty polls made zero semaphore accesses. When a
+pair changed between observing a token and obtaining the lock, the old
+frame took the generic route and the next one took the native route.
+Immediately before switching RAM builds, `a277afe` measured 1570.652 /
+730.500 Mbit/s on one additional LAN1/phone run (`lan-before-idlepoll`).
+
+| Direct bridge, P1 | Forward Mbit/s (three runs) | Mean | Reverse Mbit/s (three runs) | Mean |
+| --- | --- | ---: | --- | ---: |
+| Mac LAN1 to phone | 1527.764, 1466.382, 1577.689 | 1523.945 | 791.913, 815.430, 812.285 | 806.543 |
+| Mac Wi-Fi to phone | 678.339, 709.891, 706.840 | 698.357 | 589.309, 619.701, 565.408 | 591.473 |
+
+Both directed native rows were present in all twelve active snapshots. The
+LAN forward gate remains open; the largest TCP retransmit count on this
+path was 1,583 in the fastest of the three runs. The final FE sample showed
+7,945,718 submitted and completed, zero faults/drops/inflight and no
+full-FIFO batches. Wi-Fi HTTPS returned 200. Radio counters and raw runs:
+`ordinary-pipeline-idlepoll/{lan-p1,wlan-p1,board-samples,post-wlan-wan-check}`.
