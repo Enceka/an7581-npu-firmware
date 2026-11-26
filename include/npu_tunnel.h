@@ -42,6 +42,7 @@ enum npu_tunnel_handoff npu_tunnel_accept_tracked(struct npu_tunnel_token *token
 int npu_tunnel_resume_tracked(struct npu_channel7_target *tail);
 int npu_tunnel_flush_tracked(struct npu_channel7_target *tail);
 #if NPU_CT_FE_TUNNEL_FLUSH
+uint16_t npu_tunnel_request_fe_flush(void);
 int npu_tunnel_flush_submit_one(uint32_t *packet, uint32_t *length);
 void npu_tunnel_flush_retire_locked(void);
 #endif

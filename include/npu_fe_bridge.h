@@ -5,7 +5,7 @@
 
 enum npu_fe_owner_phase {
     NPU_FE_EMPTY, NPU_FE_HELD, NPU_FE_FORWARD, NPU_FE_PAD, NPU_FE_DROP,
-    NPU_FE_FAULT, NPU_FE_WAIT
+    NPU_FE_FAULT, NPU_FE_WAIT, NPU_FE_TUNNEL
 };
 
 /* One zero-initialized owner exclusively operates bridge channel 7. */
@@ -140,7 +140,7 @@ struct npu_fe_pipe_entry {
     uint8_t flags;
     uint8_t native_pair;
     uint8_t auth_slot;
-    uint16_t reserved;
+    uint8_t expected_commands, reserved;
 };
 #if NPU_CT_FE_NATIVE
 int npu_fe_pipeline_handoff(uint32_t slot, struct npu_fe_pipe_entry *entry);

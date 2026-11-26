@@ -43,6 +43,7 @@ class Generic:
         _, self.r, _ = pair.wifi_rx_rings(2, (1, 0), (4, 4), True)
         self.r.semaphore_indices = (18, 27, 28, 29, 30)
         self.rx, self.pending, self.published, self.outputs = [], [], [], []
+        self.offsets = []
         self.slots, self.fields, self.owned, self.retired = 8, {}, set(), set()
         self.releases, self.retains = Counter(), Counter()
         self.accesses, self.pops, self.retries = [], 0, 0
@@ -101,6 +102,7 @@ class Generic:
             command = (value | 0x20000000, self.fields[0x1e4] >> 16, self.fields[0x1e8])
             assert all(self.fields[x] == 0 for x in range(0x1ec, 0x1fc, 4))
             self.pending.append(command)
+            self.offsets.append(self.fields[0x1e4] & 0xffff)
             self.published.append(command)
             self.fields.clear()
             self.slots -= 1
@@ -146,12 +148,15 @@ class Generic:
             assert self.assembly is None
             self.assembly = bytearray()
         assert self.assembly is not None
-        self.assembly.extend(self.r.cpu.mem_read(address, length))
+        self.assembly.extend(self.r.cpu.mem_read(address + self.offsets.pop(0), length))
         if op in (0, 2):
             assert address in self.owned
             self.owned.remove(address)
             self.releases[address] += 1
             self.retired.add(address)
+        elif op == 1:
+            assert address in self.owned and first and not last
+            self.retains[address] += 1
         else:
             assert op == 5 and info == 0x45000007
             assert not self.pool <= address < self.pool + 0x10000

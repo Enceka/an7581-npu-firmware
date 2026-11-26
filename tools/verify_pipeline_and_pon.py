@@ -372,6 +372,116 @@ def test_selector2_pipeline(pair):
     return {'releases': 2, 'ordinary_frames': 2, 'hart0_doorbells': 0}
 
 
+def test_tunnel_rx(pair):
+    def fragment(t, family, first, source=24):
+        body = bytes(range(24)) if first else bytes(range(24, 40))
+        ip_bytes = 20 if family == 4 else 48
+        payload = bytearray(frame(family, 14 + ip_bytes + len(body), proto=17 if family == 4 else 44))
+        payload[-len(body):] = body
+        if family == 4:
+            struct.pack_into('!HH', payload, 18, 0x3141, 0x2000 if first else 3)
+        else:
+            struct.pack_into('!BBHI', payload, 54, 17, 0, 1 if first else 24, 0x31415926)
+        token, _ = t.inject(bytes(payload), source=source)
+        t.r.cpu.mem_write(token, struct.pack('<II', len(payload) | 14 << 20 |
+                          1 << (27 if family == 4 else 28), 2 << 28))
+        return token
+
+    def setup():
+        t = PipelineHarness(pair)
+        t.arm()
+        assert t.command(1) == (0, 63)
+        return t
+
+    for family in (4, 6):
+        t = setup()
+        first = fragment(t, family, True)
+        assert t.step() == 0 and t.pops == 1 and not t.published and t.owned == {first}
+        # Keep eight ordinary entries in front of the following fragment.
+        for i in range(8):
+            t.inject(packet(4, tcp=True, size=128))
+            assert t.step() == 1
+            t.consume()
+        last = fragment(t, family, False)
+        assert t.step() == 1 and t.pops == 9 and t.pipe_stats()[2] == 8
+        t.emit()
+        t.slots = 1
+        t.inject(packet(4, tcp=True, size=60))
+        for i in range(2 if family == 4 else 3):
+            assert t.step() == 1 and t.pops == 10 and len(t.pending) == 1
+            t.consume()
+        assert t.pipe_stats()[2] == 8
+        merged = t.outputs[-1][32:]
+        assert merged[34 if family == 4 else 54:] == bytes(range(40))
+        if family == 4:
+            assert struct.unpack_from('!H', merged, 16)[0] == 60 and merged[20:22] == bytes(2)
+            assert sum(struct.unpack_from('!10H', merged, 14)) % 65535 == 0
+        else:
+            assert struct.unpack_from('!H', merged, 18)[0] == 40 and merged[20] == 17
+        assert t.retains[first] == (family == 6)
+        assert t.releases[first] == t.releases[last] == 1 and not t.accesses
+        for _ in range(8): t.emit()
+        t.slots = 8
+        for _ in range(2):
+            assert t.step() == 1
+            t.consume()
+        t.emit()
+        assert t.step() == 0 and t.pipe_stats()[2] == 0 and not t.owned
+        assert t.pops == 11 and t.completion()[6:9] == (10, 10, 0)
+        assert [v >> 24 & 7 for _, _, v in t.published[8:]] == ([0, 0] if family == 4 else [1, 0, 0]) + [0, 5]
+
+    # Request selector 2 once the new FIFO token is held but not accepted.
+    t = setup()
+    old = fragment(t, 4, True)
+    assert t.step() == 0
+    new = fragment(t, 4, True)
+    addr = pair.symbols['npu_tunnel_accept_tracked']
+    hook = t.r.cpu.hook_add(UC_HOOK_CODE, lambda *args: t.r.blocked_semaphores.add(27), begin=addr, end=addr)
+    assert t.step() == 1 and t.phase() == 1 and t.pops == 2
+    t.r.cpu.hook_del(hook)
+    t.r.blocked_semaphores.clear()
+    assert t.r.call(pair.symbols['npu_tunnel_request_fe_flush']) == 0
+    assert t.step() == 1 and t.phase() == 1 and len(t.pending) == 1
+    t.consume()
+    assert t.step() == 0 and t.phase() == 0 and t.owned == {new} and t.releases[old] == 1
+    # Quiesce issues the orphan release and waits for consumption and pool recovery.
+    assert t.r.call(pair.symbols['npu_fe_fallback_enable'], 0) == 1
+    assert t.step() == 1 and not t.control()[3]
+    t.consume()
+    for _ in range(3): t.step()
+    assert t.control()[3] and not t.owned and not t.accesses and t.pops == 2
+    t = setup()
+    fragment(t, 6, True)
+    assert t.step() == 0
+    fragment(t, 6, False)
+    assert t.r.call(pair.symbols['npu_fe_fallback_enable'], 0) == 1
+    assert t.step() == 1 and len(t.pending) == 3
+    for _ in range(3): t.consume()
+    t.emit()
+    for _ in range(3): t.step()
+    assert t.control()[3] and sum(t.releases.values()) == 2 and len(t.outputs) == 1
+    # Retain an IPv6 completion awaiting RXMBI; the oldest fault must report all three commands.
+    t = setup()
+    fragment(t, 6, True)
+    assert t.step() == 0
+    last = fragment(t, 6, False)
+    start = t.tick
+    assert t.step() == 1
+    for _ in range(3): t.consume()
+    t.tick = start + 100
+    assert t.step() == 0xffffffff
+    fault = decode(bytes(t.r.cpu.mem_read(pair.symbols['npu_fe_fault_latch'], 144)))
+    assert (fault['reason'], fault['expected_commands'], fault['expected_packets']) == (7, 3, 1)
+    assert fault['packet'] == f'0x{last:08x}' and not t.accesses
+    t = setup()
+    invalid = fragment(t, 4, True, source=2)
+    assert t.step() == 1 and len(t.pending) == 1 and t.pending[0][2] >> 24 & 7 == 2
+    t.consume()
+    assert t.step() == 0 and t.releases[invalid] == 1 and not t.owned
+    return {'families': [4, 6], 'max_depth': 8, 'mixed_packets_per_family': 10,
+            'selector2_while_held': True, 'quiesce_released_orphan': True}
+
+
 def test_pipeline_backpressure(pair):
     """Prove 8-slot pipeline drains BRIDGE_RX_FIFO even while RXMBI lags behind,
     eliminating the WAIT_PACKET deadlock when PSE shared buffer pressure occurs."""
@@ -677,6 +787,8 @@ def main():
         out["gate_return_port"] = test_gate_return_port(pair)
     if 'npu_ct_fe_tunnel_flush_profile' in pair.symbols:
         out['selector2_pipeline'] = test_selector2_pipeline(pair)
+    if 'npu_ct_fe_tunnel_rx_profile' in pair.symbols:
+        out['tunnel_rx_pipeline'] = test_tunnel_rx(pair)
     if args.output is not None:
         args.output.write_text(json.dumps(out, indent=2) + "\n")
     print(json.dumps(out, indent=2))

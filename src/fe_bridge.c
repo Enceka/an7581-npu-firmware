@@ -332,7 +332,7 @@ static void fe_record_fault(uint32_t reason, uint32_t tick,
     npu_fe_fault_latch.tick = tick;
 #if NPU_CT_FE_PIPELINE
     if (head) {
-        uint32_t commands = head->expected_packets && head->frame_bytes < 72u ? 2u : 1u;
+        uint32_t commands = head->expected_commands;
         npu_fe_fault_latch.wait_start = head->start_tick;
         npu_fe_fault_latch.owner_phase = NPU_FE_LATCH_PIPE_WAIT;
         npu_fe_fault_latch.packet = head->packet;
@@ -529,6 +529,95 @@ static uint32_t fe_pipe_staged_pkts;
 static uint32_t fe_pipe_staged_packet;
 static uint16_t fe_pipe_staged_bytes;
 static uint32_t fe_pipe_staged_valid;
+#if NPU_CT_FE_TUNNEL_FLUSH
+static int fe_pipe_flush_one(uint32_t tick)
+{
+    uint32_t packet, length;
+    if (!npu_tunnel_flush_submit_one(&packet, &length)) return 0;
+    uint32_t slot = npu_fe_pipeline_stats.tail;
+    struct npu_fe_pipe_entry *e = &fe_pipe[slot];
+    e->start_tick = tick;
+    e->packet = packet;
+    e->frame_bytes = (uint16_t)(length - 32u);
+    e->target_cmd = ++fe_pipe_cmd_cursor;
+    e->target_pkt = fe_pipe_pkt_cursor;
+    e->expected_commands = 1u;
+    e->expected_packets = e->native_pair = e->auth_slot = 0u;
+    e->flags = 2u;
+    fe_pipe_publish(slot);
+    return 1;
+}
+#endif
+#if NPU_CT_FE_TUNNEL_RX
+const uint32_t npu_ct_fe_tunnel_rx_profile = 1u;
+static struct npu_channel7_target fe_tunnel_start;
+
+/* The shared reassembly slots belong to one untagged LAN. Keep L3 offsets,
+ * declared lengths and family flags consistent with the actual frame. */
+static int fe_tunnel_admit(const struct npu_fe_owner *o)
+{
+    const uint32_t *d = o->rx_descriptor;
+    uint32_t n = o->frame_bytes;
+    if (d[2] != 7u || d[5] >> 28u != 6u || (d[6] & 31u) != NPU_CT_FE_SOURCE_PORT ||
+        ((d[0] >> 20u) & 127u) != 14u || n < 34u || n > NPU_CT_FE_MAX_FRAME) return 0;
+    uintptr_t ip = o->packet + 46u;
+    uint32_t family = (d[0] >> 27u) & 3u;
+    if (family == 1u && fe_be16(ip - 2u) == 0x0800u && npu_mmio_read8(ip) == 0x45u) {
+        uint32_t frag = fe_be16(ip + 6u);
+        return fe_be16(ip + 2u) == n - 14u && n > 34u &&
+               (frag == 0x2000u ? ((n - 34u) & 7u) == 0u : frag && frag < 0x2000u);
+    }
+    return family == 2u && n >= 62u && fe_be16(ip - 2u) == 0x86ddu &&
+           (npu_mmio_read8(ip) >> 4u) == 6u && npu_mmio_read8(ip + 6u) == 44u &&
+           fe_be16(ip + 4u) == n - 54u;
+}
+
+static int fe_tunnel_step(uint32_t tick)
+{
+    struct npu_fe_owner *o = &fe_runtime_owner;
+    if (npu_fe_pipeline_stats.depth == NPU_FE_PIPE_DEPTH) return NPU_TUNNEL_RETRY;
+    struct npu_channel7_target tail = {fe_pipe_cmd_cursor, fe_pipe_pkt_cursor};
+    int pending;
+    if (o->phase == NPU_FE_HELD) {
+        struct npu_tunnel_token token = {o->packet};
+        fe_tunnel_start = tail;
+        int status = npu_tunnel_accept_tracked(&token, &tail);
+        if (status == NPU_TUNNEL_BUSY) {
+            /* A selector-2 request may have raced the FIFO pop. */
+            if (fe_pipe_flush_one(tick)) return NPU_TUNNEL_RETRY;
+            return tick - fe_wait_start_tick < FE_WAIT_TIMEOUT_TICKS ? NPU_TUNNEL_RETRY :
+                   fe_runtime_fault(NPU_FE_FAULT_WAIT_NATIVE_LOCK, tick);
+        }
+        if (status < 0) return fe_runtime_fault(NPU_FE_FAULT_OWNER, tick);
+        o->packet = token.packet;
+        o->phase = NPU_FE_TUNNEL;
+        pending = status == NPU_TUNNEL_TAKEN_PENDING;
+    } else {
+        pending = npu_tunnel_resume_tracked(&tail);
+    }
+    fe_pipe_cmd_cursor = tail.commands;
+    fe_pipe_pkt_cursor = tail.packets;
+    if (pending) {
+        if (tick - fe_wait_start_tick < FE_WAIT_TIMEOUT_TICKS) return NPU_TUNNEL_RETRY;
+        return fe_runtime_fault(NPU_FE_FAULT_STEP, tick);
+    }
+    if (tail.commands != fe_tunnel_start.commands) {
+        uint32_t slot = npu_fe_pipeline_stats.tail;
+        struct npu_fe_pipe_entry *e = &fe_pipe[slot];
+        e->start_tick = tick;
+        e->packet = npu_fe_last_capture.packet;
+        e->frame_bytes = (uint16_t)o->frame_bytes;
+        e->target_cmd = tail.commands;
+        e->target_pkt = tail.packets;
+        e->expected_commands = tail.commands - fe_tunnel_start.commands;
+        e->expected_packets = tail.packets - fe_tunnel_start.packets;
+        e->native_pair = e->auth_slot = e->flags = 0u;
+        fe_pipe_publish(slot);
+    }
+    o->phase = NPU_FE_EMPTY;
+    return npu_fe_pipeline_stats.depth ? NPU_TUNNEL_RETRY : 0;
+}
+#endif
 #endif
 
 #if !NPU_CT_FE_PIPELINE
@@ -692,20 +781,12 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
             return NPU_TUNNEL_RETRY;
         }
 #if NPU_CT_FE_TUNNEL_FLUSH
-        uint32_t packet, length;
-        if (npu_tunnel_flush_submit_one(&packet, &length)) {
-            uint32_t slot = npu_fe_pipeline_stats.tail;
-            struct npu_fe_pipe_entry *e = &fe_pipe[slot];
-            e->packet = packet;
-            e->frame_bytes = (uint16_t)(length - 32u);
-            e->start_tick = ticks_10ms;
-            e->target_cmd = ++fe_pipe_cmd_cursor;
-            e->target_pkt = fe_pipe_pkt_cursor;
-            e->expected_packets = e->native_pair = e->auth_slot = 0u;
-            e->flags = 2u;
-            fe_pipe_publish(slot);
+#if NPU_CT_FE_TUNNEL_RX
+        if (!npu_fe_control.enabled && !npu_fe_control.quiesced && !fe_rx_ready(&fe_runtime_owner))
+            (void)npu_tunnel_request_fe_flush();
+#endif
+        if (fe_pipe_flush_one(ticks_10ms))
             return NPU_TUNNEL_RETRY;
-        }
 #endif
 #endif
         if (!npu_fe_control.enabled) {
@@ -758,7 +839,13 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
         if (result != 2)
             return result;
         fe_capture();
+#if NPU_CT_FE_TUNNEL_RX
+        fe_wait_start_tick = ticks_10ms;
+#endif
     }
+#if NPU_CT_FE_TUNNEL_RX
+    if (fe_runtime_owner.phase == NPU_FE_TUNNEL) return fe_tunnel_step(ticks_10ms);
+#endif
     if (fe_runtime_owner.phase == NPU_FE_HELD) {
 #if NPU_CT_ETH_RETURN
         if (npu_er_active()) goto cpu_return;
@@ -769,7 +856,14 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
         if ((fe_runtime_owner.rx_descriptor[6] & 31u) == 2u)
             config = &npu_fe_pon_fallback_config;
 #endif
-        int decision = npu_fe_fallback_policy(&fe_runtime_owner, config, tx);
+        int decision;
+#if NPU_CT_FE_TUNNEL_RX
+        if (((fe_runtime_owner.rx_descriptor[1] >> 28u) & 7u) == 2u) {
+            if (fe_tunnel_admit(&fe_runtime_owner)) return fe_tunnel_step(ticks_10ms);
+            decision = 0;
+        } else
+#endif
+            decision = npu_fe_fallback_policy(&fe_runtime_owner, config, tx);
         if (decision < 0)
             return fe_runtime_fault(NPU_FE_FAULT_POLICY, ticks_10ms);
         int result;
@@ -869,6 +963,7 @@ decision_done:
         e->target_cmd = fe_pipe_cmd_cursor;
         e->target_pkt = fe_pipe_pkt_cursor;
         e->expected_packets = (uint8_t)fe_pipe_staged_pkts;
+        e->expected_commands = fe_pipe_staged_pkts && fe_pipe_staged_bytes < 72u ? 2u : 1u;
         e->packet = fe_pipe_staged_packet;
         e->frame_bytes = fe_pipe_staged_bytes;
         fe_pipe_staged_valid = 0u;

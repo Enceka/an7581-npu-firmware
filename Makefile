@@ -25,6 +25,15 @@ $(error CT_FE_TUNNEL_FLUSH requires CT_FE_GENERIC=1 and CT_FE_PIPELINE=1)
 endif
 endif
 CT_FE_AUTH ?= 0
+CT_FE_TUNNEL_RX ?= 0
+ifneq ($(filter $(CT_FE_TUNNEL_RX),0 1),$(CT_FE_TUNNEL_RX))
+$(error CT_FE_TUNNEL_RX must be 0 or 1)
+endif
+ifeq ($(CT_FE_TUNNEL_RX),1)
+ifneq ($(CT_FE_TUNNEL_FLUSH):$(CT_FE_AUTH):$(CT_FE_PON_GENERIC):$(CT_FE_PON_AUTH),1:0:0:0)
+$(error CT_FE_TUNNEL_RX requires CT_FE_TUNNEL_FLUSH=1 and the LAN-only, non-auth profile)
+endif
+endif
 CT_FE_AUTH_MAILBOX ?= 0
 CT_BANK1_GATE ?= 0
 CT_ETH_RETURN ?= 0
@@ -77,7 +86,7 @@ FLAGS += -DNPU_CT_NATIVE_PAIRS=$(CT_NATIVE_PAIRS)
 FLAGS += -DNPU_CT_FE_AUTH=$(CT_FE_AUTH) -DNPU_CT_FE_AUTH_MAILBOX=$(CT_FE_AUTH_MAILBOX) -DNPU_CT_BANK1_GATE=$(CT_BANK1_GATE) -DNPU_CT_ETH_RETURN=$(CT_ETH_RETURN) -DNPU_CT_ETH_RETURN_DMA=$(CT_ETH_RETURN_DMA)
 FLAGS += -DNPU_CT_FE_NATIVE=$(CT_FE_NATIVE) -DNPU_CT_FE_PON_GENERIC=$(CT_FE_PON_GENERIC) -DNPU_CT_FE_PON_AUTH=$(CT_FE_PON_AUTH) -DNPU_CT_FE_PIPELINE=$(CT_FE_PIPELINE)
 FLAGS += -DNPU_CT_FE_GENERIC=$(CT_FE_GENERIC) -DNPU_CT_FE_SOURCE_PORT=$(CT_FE_SOURCE_PORT) -DNPU_CT_FE_MAX_FRAME=$(CT_FE_MAX_FRAME)
-FLAGS += -DNPU_CT_FE_TUNNEL_FLUSH=$(CT_FE_TUNNEL_FLUSH)
+FLAGS += -DNPU_CT_FE_TUNNEL_FLUSH=$(CT_FE_TUNNEL_FLUSH) -DNPU_CT_FE_TUNNEL_RX=$(CT_FE_TUNNEL_RX)
 FW ?= npu_rv32.bin
 DATA ?= npu_data.bin
 OBJECTS := build/payload.o build/instructions.o build/platform.o build/uart.o build/mailbox.o build/wifi_host_rx.o build/tunnel.o build/fe_bridge.o build/ingress_auth.o build/eth_return.o
@@ -150,10 +159,10 @@ build/wifi_host_rx.o: src/wifi_host_rx.c build/.ct-native-pairs-$(CT_NATIVE_PAIR
 build/tunnel.o: src/tunnel.c | build
 	$(CC) $(FLAGS) -MMD -MP -c $< -o $@
 
-build/.ct-fe-tunnel-flush-$(CT_FE_TUNNEL_FLUSH): | build
+build/.ct-fe-tunnel-flush-$(CT_FE_TUNNEL_FLUSH)-$(CT_FE_TUNNEL_RX): | build
 	rm -f build/.ct-fe-tunnel-flush-*
 	touch $@
-build/tunnel.o build/fe_bridge.o: build/.ct-fe-tunnel-flush-$(CT_FE_TUNNEL_FLUSH)
+build/tunnel.o build/fe_bridge.o: build/.ct-fe-tunnel-flush-$(CT_FE_TUNNEL_FLUSH)-$(CT_FE_TUNNEL_RX)
 
 build/libnpu-payload.a: $(OBJECTS)
 	$(AR) rcsD $@ $^

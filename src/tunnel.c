@@ -255,6 +255,15 @@ static int ipv4_following(uint32_t length, uint32_t packet, uint32_t offset)
     tunnel_submission.segments[1] = (struct reassembly_span){packet, payload, offset + 52u};
     tunnel_submission.first_patch = patch;
     npu_mmio_write16(first_header + 2u, network_half((uint16_t)(total + payload)));
+#if NPU_CT_FE_TUNNEL_RX
+    /* FE reinjects the reassembled header after changing both length and MF. */
+    uint32_t sum = 0u;
+    for (uint32_t pos = 0u; pos < header_bytes; pos += 2u)
+        if (pos != 10u) sum += network_half(npu_mmio_read16(first_header + pos));
+    sum = (sum >> 16u) + (sum & 0xffffu);
+    sum += sum >> 16u;
+    npu_mmio_write16(first_header + 10u, network_half((uint16_t)~sum));
+#endif
     tunnel_submission.next = 0u;
     tunnel_submission.count = 2u;
     return 0;
@@ -405,7 +414,7 @@ int npu_tunnel_flush_tracked(struct npu_channel7_target *tail)
 }
 
 #if NPU_CT_FE_TUNNEL_FLUSH
-static uint16_t request_fe_flush(void)
+uint16_t npu_tunnel_request_fe_flush(void)
 {
     uintptr_t lock = npu_tunnel_try_lock();
     if (!lock) return 0;
@@ -534,7 +543,7 @@ uint16_t npu_tunnel_dispatch(uint32_t parameter, uint16_t length)
         }
         if (index == 2u)
 #if NPU_CT_FE_TUNNEL_FLUSH
-            return request_fe_flush();
+            return npu_tunnel_request_fe_flush();
 #else
             return npu_tunnel_flush_tracked(0);
 #endif
