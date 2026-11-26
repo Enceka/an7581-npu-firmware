@@ -54,6 +54,14 @@ Linux host mailbox 可将 `0x8xxxxxxx` 等真实 DMA 地址写入参数寄存器
 
 释放对应原厂 `0x0648 → 0x03f0`，只读一次 `0x1ec1206c` bits 15:8 判断发送容量；零容量返回失败，不写发送寄存器。非零容量依次写七个 32 位字：`0x1ec121e4 = length << 16`、`0x1ec121e8 = 0xc2000007`、`0x1ec121ec/1f0/1f4/1f8 = 0`，最后向 `0x1ec121e0` 写 `packet & 0x1fffffff` 提交。
 
+### LAN1 普通分片的实板入口
+
+`c865c35` RAM 固件（NPU code SHA-256 `76ed9c882c5bc7dc501be32d5408fe6bf5de8fd49919ab610ad0657254eadb7a`）上，Mac 从 en6 的 LAN1 地址向已关联手机发送 ICMP Echo，MTU 1500。136 字节载荷的两个对照和 2000 字节载荷的三批 5、5、2 个请求全部收到完整回复。采到的 12 个尾片的 IPv4 字节偏移均为 1480，IP 长度 548，帧长 562。入口描述符 word1 为 `0x00d80000`（类型 0）、word2 为 7、word5 的 PSE 为 6、word6 的来源端口为 24。两个未分片对照同为类型 0。单槽采样只取得尾片，首片的描述符类型仍待观测。该镜像运行普通转发路径。
+
+FE `REG_IP_FRAG_FP`（物理 `0x1fb52010`）读数为 `0x001600c3`。低半字解出 fragment force port 6、NBQ 3，高半字为 assemble force port 0、NBQ 22，符合 host `airoha_eth.c` 的初始化值。原厂 `fe_core.ko` 的 `feSetFragmentForcePort` 和 `feSetAssembleForcePort` 分别更新这一寄存器的 `[8:5]/[4:0]` 和 `[24:21]/[20:16]`。后续须定位选择这条路由的原厂条件，并观测类型 2 输入和重组输出。原始实板记录保存在工作区 `build/lan-fe-frag.Iry1B2/`。
+
+复测时先核对实板 boot ID、固件摘要和对应 ELF。用目标 AArch64 工具链编译 `tools/fe_fragment_observer.c`，将 `CAPTURE_OFFSET` 定为该 ELF 中 `npu_fe_last_capture` 相对 `0x3e903000` 的字节偏移（本版为 `0x478`）。在板上以 LAN1 源 IP 和手机目标 IP 为两个参数运行；窗口开始时输出 `ready force_port=...`。在 Mac 用 `ping -b en6 -S <源IP> -c 5 -i 0.4 -p 4e50554652414731 -s 2000 <目标IP>` 发送。工具只读映射，最多采样五秒，按地址、ICMP 和载荷标记筛选，输出连续发布且两次序号一致的快照。
+
 ### 分段提交原语
 
 通道 7 的跟踪入口 `npu_tunnel_accept_tracked`、`npu_tunnel_resume_tracked`、`npu_tunnel_flush_tracked` 由同一所有者传入累计目标 `(RXCMD, RXMBI)`。每次成功写门铃才增加命令目标；队列满或锁忙时只保留之前已写入的部分。IPv4 两片为 `op0,op0`（2 条命令、1 个输出包）；IPv6 为 `op1,op0,op0`（3、1）：第一条保留首片供第二条使用，尾片在第三条消费。`op2` 归还缓冲区为（1、0）；保存首片尚无命令，为（0、0）。这两种重组没有 `op5`；普通 FE 短帧的 `op0,op5` 使用另一个保留的填充源。
