@@ -72,6 +72,8 @@ FE `REG_IP_FRAG_FP`（物理 `0x1fb52010`）读数为 `0x001600c3`。低半字�
 
 在开发机运行 `cc -std=c11 -Wall -Wextra -Werror tests/fe_service_marker_test.c -o /tmp/fe-service-marker-test && /tmp/fe-service-marker-test` 可验证同五元组标记关联、不同 VLAN 层数、旧批次、截短、分片及不一致长度的过滤。
 
+2026-11-27 在 HG5585F-CT 上固定 Mac `en6` → 5 GHz 手机、UDP 49580→49581、同一批次，交替发送 16、128、512 字节 UDP 载荷各 20 个。LAN1 观察器依次采到 0、20、20 个，40 个描述符的 `word6 & 31` 都是 24。发送器据此默认使用 128 字节，可用 `--payload-bytes 16` 复测小包；多接口机器用 `--interface en6` 指定出口。随后独立批次 `f5ded1a2` 使用工具默认值，12/12 个包的五元组、批次、包号和端口 24 均匹配。原始记录：板测工作区 `build/pon-full-20261127/{lan1-8ebecf07.log,probe-sent.jsonl,probe-validation.log}`。这组数据用于检验 GDM4 采集路径；GDM2 光侧样本单列。
+
 观察器报告 `ready` 后，在相应入口的发送端运行 `python3 tools/fe_service_probe.py 7b2a605c 192.0.2.1 198.51.100.2 1 4 7`。替换为实际配置在该端点的源地址和可达单播目的地址。默认 UDP 源/目的端口为 49580/49581。知道业务归属的是端点或 OLT 配置；发送器只记录 socket 已发出的五元组、批次和包号。使用相同 IP/端口的隔离端点，分别分配不重复的包号；另一入口可用 `2 5 8`，对照组可用 `3 6 9`，每次观察窗口保存其对应的发送清单。
 
 普通 RAM FIT（NPU `76ed9c88…`）的 `xpon_mac` 在 DT 中关闭。当前可在已配置的 LAN1→NPU 路径上收上述标记作采集正对照，并检查实际 `desc[6] & 31`；LAN1 的 24 单列。主机 `__airoha_enable_gdm2_loopback` 把 GDM2 直接转发到 GDM3/4 并关闭该口 IFC，且与 PON 设备互斥，普通以太网回送须单列。要采业务样本，需有能送至 FE FIFO 的 GDM2 入口、独立配置的两个已知业务和一个无效映射。优先选合法范围内仅高位不同的业务；抓取三组相同五元组的数据，同时记录光侧输入、FE 八字及 CPU/丢弃计数。无效包若在 FIFO 前被拦截，只记录丢弃位置和计数；FE32 的无效编码仍待带独立无效标志的实物样本。
