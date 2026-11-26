@@ -15,7 +15,8 @@ from unicorn.riscv_const import (
 )
 
 from evidence import STOCK_DIGESTS
-from tunnel_diff import tunnel_cases, tunnel_ipv4_following_cases, tunnel_reassembly_cases, tunnel_segment_cases
+from tunnel_diff import (tunnel_cases, tunnel_ipv4_following_cases, tunnel_ipv6_following_cases,
+                         tunnel_reassembly_cases, tunnel_segment_cases)
 
 CODE = 0x84000000
 GLOBAL = 0x3E900000
@@ -2303,6 +2304,7 @@ def main():
     counts['tunnel_reassembly'], tunnel_reassembly_guards = tunnel_reassembly_cases(pair, CODE, GLOBAL, COMMAND)
     counts['tunnel_segments'], tunnel_segment_guards = tunnel_segment_cases(pair, CODE, COMMAND)
     counts['tunnel_ipv4_following'], tunnel_ipv4_guards = tunnel_ipv4_following_cases(pair, CODE, GLOBAL, COMMAND)
+    counts['tunnel_ipv6_following'], tunnel_ipv6_guards = tunnel_ipv6_following_cases(pair, CODE, GLOBAL, COMMAND)
     hwnat_results = [pair.wifi_hwnat_init(sync) for sync in (False, True)]
     counts['wifi_hwnat_init'] = sum(result[0] for result in hwnat_results)
     counts['wifi_pcie_state'] = sum(pair.wifi_pcie_state(sync) for sync in (False, True))
@@ -2563,6 +2565,7 @@ def main():
                                      'wifi_sram_diagnostic_length_and_uart_busy': 7,
                                      'tunnel_segment_inputs_full': tunnel_segment_guards,
                                      'tunnel_ipv4_following_inputs_retry': tunnel_ipv4_guards,
+                                     'tunnel_ipv6_following_inputs_retry': tunnel_ipv6_guards,
                                      'wifi_rx_error_retry_length_and_no_wrap': 4,
                                      'wifi_hwnat_truncation': sum(result[1] for result in hwnat_results),
                                      'wifi_last_rate_and_init_truncation': sum(result[1] for result in fixed_results),

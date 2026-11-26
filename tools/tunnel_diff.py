@@ -1,88 +1,98 @@
 import struct
 
 
-def tunnel_ipv4_following_cases(pair, code, globals_base, command):
-    cases = 0
-    guards = 0
+def following_fixture(pair, code, command, header_bytes, first_offset, following_offset,
+                      first_payload, following_payload, encapsulation, ipv6=False):
+    stock, rebuilt = pair.make()
+    logs = ([], [])
+    queues = ([], [])
+    capacity = ([1] * 3, [1] * 3)
+    receiving = [False, False]
 
-    def fixture(header_bytes, first_offset, following_offset, first_payload, following_payload, encapsulation):
-        stock, rebuilt = pair.make()
-        logs = ([], [])
-        queues = ([], [])
-        capacity = ([1, 1], [1, 1])
-        receiving = [False, False]
+    def read(cpu, offset, size, index):
+        assert size == 4 and offset in (0x6c, 0xf0)
+        if offset == 0xf0:
+            assert queues[index]
+            value = queues[index].pop(0)
+        elif receiving[index]:
+            receiving[index] = False
+            value = len(queues[index]) | 0x100
+        else:
+            value = (capacity[index].pop(0) if capacity[index] else 0) << 8
+        logs[index].append(('read', 0x1ec12000 + offset, size, value))
+        return value
 
-        def read(cpu, offset, size, index):
-            assert size == 4 and offset in (0x6c, 0xf0)
-            if offset == 0xf0:
-                assert queues[index]
-                value = queues[index].pop(0)
-            elif receiving[index]:
-                receiving[index] = False
-                value = len(queues[index]) | 0x100
+    def write(cpu, offset, size, value, index):
+        assert size == 4 and offset in range(0x1e0, 0x1fc, 4)
+        logs[index].append(('write', 0x1ec12000 + offset, size, value))
+
+    packets = (0x20004000, 0x20016000)
+    lengths = (32 + first_offset + header_bytes + first_payload,
+               (80 if ipv6 else 52) + following_offset + following_payload)
+    for index, trace in enumerate((stock, rebuilt)):
+        trace.cpu.mmio_map(0x1ec12000, 0x1000, read, index, write, index)
+        trace.cpu.mem_map(packets[0], 0x23000)
+        for number, (packet, length, offset, header_size, payload_size) in enumerate(zip(
+                packets, lengths, (first_offset, following_offset),
+                (header_bytes, 20), (first_payload, following_payload))):
+            payload = bytearray(b'\xa5' * length)
+            struct.pack_into('<II', payload, 0, 1 << (28 if ipv6 else 27) | offset << 20 | length - 32, 2 << 28)
+            struct.pack_into('>H', payload, 44, encapsulation)
+            if encapsulation == 0x8100:
+                struct.pack_into('>H', payload, 48, 0x8864)
+            header = 32 + offset
+            if ipv6:
+                payload[header] = 0x60
+                struct.pack_into('>HBB', payload, header + 4, payload_size + 8, 44, 64)
+                payload[header + 8:header + 40] = bytes(range(32))
+                struct.pack_into('>BBHI', payload, header + 40, 17, 0,
+                                 1 if number == 0 else first_payload, 0x12345678)
             else:
-                value = (capacity[index].pop(0) if capacity[index] else 0) << 8
-            logs[index].append(('read', 0x1ec12000 + offset, size, value))
-            return value
-
-        def write(cpu, offset, size, value, index):
-            assert size == 4 and offset in range(0x1e0, 0x1fc, 4)
-            logs[index].append(('write', 0x1ec12000 + offset, size, value))
-
-        packets = (0x20004000, 0x20016000)
-        lengths = (32 + first_offset + header_bytes + first_payload,
-                   52 + following_offset + following_payload)
-        for index, trace in enumerate((stock, rebuilt)):
-            trace.cpu.mmio_map(0x1ec12000, 0x1000, read, index, write, index)
-            trace.cpu.mem_map(packets[0], 0x13000)
-            for number, (packet, length, offset, header_size, payload_size) in enumerate(zip(
-                    packets, lengths, (first_offset, following_offset),
-                    (header_bytes, 20), (first_payload, following_payload))):
-                payload = bytearray(b'\xa5' * length)
-                struct.pack_into('<II', payload, 0, 1 << 27 | offset << 20 | length - 32, 2 << 28)
-                struct.pack_into('>H', payload, 44, encapsulation)
-                if encapsulation == 0x8100:
-                    struct.pack_into('>H', payload, 48, 0x8864)
-                header = 32 + offset
                 payload[header] = 0x40 | header_size // 4
                 struct.pack_into('>HHH', payload, header + 2, header_size + payload_size,
                                  0x1234, 0x2000 if number == 0 else first_payload // 8)
-                trace.cpu.mem_write(packet, bytes(payload))
-                if number == 0:
-                    queues[index].append(packet & 0x1fffffff)
-                    receiving[index] = True
-            if trace is stock:
-                assert trace.call(code + 0x396, 7, command + 0x400, command + 0x404) == 0
-                assert trace.call(code + 0x896, 7, lengths[0], packets[0]) == 0
-            else:
-                assert trace.call(pair.symbols['npu_tunnel_receive_step']) == 0
-            logs[index].clear()
-            queues[index].append(packets[1] & 0x1fffffff)
-            receiving[index] = True
-        return stock, rebuilt, logs, queues, capacity, receiving, packets, lengths
+            trace.cpu.mem_write(packet, bytes(payload))
+            if number == 0:
+                queues[index].append(packet & 0x1fffffff)
+                receiving[index] = True
+        if trace is stock:
+            assert trace.call(code + 0x396, 7, command + 0x400, command + 0x404) == 0
+            assert trace.call(code + 0x896, 7, lengths[0], packets[0]) == 0
+        else:
+            assert trace.call(pair.symbols['npu_tunnel_receive_step']) == 0
+        logs[index].clear()
+        queues[index].append(packets[1] & 0x1fffffff)
+        receiving[index] = True
+    return stock, rebuilt, logs, queues, capacity, receiving, packets, lengths
 
-    def stock_following(stock, length, packet):
-        assert stock.call(code + 0x396, 7, command + 0x400, command + 0x404) == 0
-        result = stock.call(code + 0x896, 7, length, packet)
-        if result == 0xffffffff:
-            return stock.call(code + 0x648, 7, length, packet)
-        return result
+
+def stock_following(code, command, stock, length, packet):
+    assert stock.call(code + 0x396, 7, command + 0x400, command + 0x404) == 0
+    result = stock.call(code + 0x896, 7, length, packet)
+    if result == 0xffffffff:
+        return stock.call(code + 0x648, 7, length, packet)
+    return result
+
+
+def tunnel_ipv4_following_cases(pair, code, globals_base, command):
+    cases = 0
+    guards = 0
 
     for header_bytes in (20, 24, 60):
         for first_offset, following_offset in ((14, 14), (22, 18)):
             for first_payload, following_payload in ((96, 72), (1440, 1401)):
                 for encapsulation in (0x0800, 0x8864, 0x8100):
-                    stock, rebuilt, logs, queues, capacity, receiving, packets, lengths = fixture(
+                    stock, rebuilt, logs, queues, capacity, receiving, packets, lengths = following_fixture(pair, code, command,
                         header_bytes, first_offset, following_offset, first_payload,
                         following_payload, encapsulation)
-                    assert stock_following(stock, lengths[1], packets[1]) == 0
+                    assert stock_following(code, command, stock, lengths[1], packets[1]) == 0
                     assert rebuilt.call(pair.symbols['npu_tunnel_receive_step']) == 0
                     assert logs[0] == logs[1]
                     for packet, length in zip(packets, lengths):
                         assert stock.cpu.mem_read(packet, length) == rebuilt.cpu.mem_read(packet, length)
                     assert stock.cpu.mem_read(globals_base + 0x378c, 12) == rebuilt.cpu.mem_read(
                         pair.symbols['reassembly_pending'] + 12, 12) == bytes(12)
-                    assert rebuilt.cpu.mem_read(pair.symbols['ipv4_submission'] + 80, 8) == bytes(8)
+                    assert rebuilt.cpu.mem_read(pair.symbols['tunnel_submission'] + 28, 8) == bytes(8)
                     cases += 1
     for failure in ('id', 'offset', 'no_pending', 'short_ihl', 'short_total',
                     'first_truncated', 'no_payload', 'total_overflow', 'first_length_overflow'):
@@ -90,7 +100,7 @@ def tunnel_ipv4_following_cases(pair, code, globals_base, command):
         following_payload = 0 if failure == 'no_payload' else 72
         if failure == 'first_length_overflow':
             first_payload, following_payload = 65504, 1
-        stock, rebuilt, logs, queues, capacity, receiving, packets, lengths = fixture(
+        stock, rebuilt, logs, queues, capacity, receiving, packets, lengths = following_fixture(pair, code, command,
             20, 14, 14, first_payload, following_payload, 0x0800)
         for trace in (stock, rebuilt):
             if failure == 'id':
@@ -112,24 +122,24 @@ def tunnel_ipv4_following_cases(pair, code, globals_base, command):
         assert rebuilt.call(pair.symbols['npu_tunnel_receive_step']) == 0
         assert rebuilt.cpu.mem_read(packets[0], lengths[0]) == first_before, failure
         assert rebuilt.cpu.mem_read(pair.symbols['reassembly_pending'] + 12, 12) == pending_before
-        assert rebuilt.cpu.mem_read(pair.symbols['ipv4_submission'] + 80, 8) == bytes(8)
+        assert rebuilt.cpu.mem_read(pair.symbols['tunnel_submission'] + 28, 8) == bytes(8)
         writes = [event for event in logs[1] if event[0] == 'write']
         assert len(writes) == 7 and writes[1][3] == 0xc2000007
         if failure in ('id', 'offset', 'no_pending'):
-            assert stock_following(stock, lengths[1], packets[1]) == 0
+            assert stock_following(code, command, stock, lengths[1], packets[1]) == 0
             assert logs[0] == logs[1]
             assert stock.cpu.mem_read(packets[0], lengths[0]) == first_before
             cases += 1
         guards += 1
     for schedule, expected_next in (((0,), 0), ((1, 0), 1)):
         for encapsulation in (0x0800, 0x8864, 0x8100):
-            stock, rebuilt, logs, queues, capacity, receiving, packets, lengths = fixture(
+            stock, rebuilt, logs, queues, capacity, receiving, packets, lengths = following_fixture(pair, code, command,
                 20, 22, 18, 96, 72, encapsulation)
-            assert stock_following(stock, lengths[1], packets[1]) == 0
+            assert stock_following(code, command, stock, lengths[1], packets[1]) == 0
             expected_writes = [event for event in logs[0] if event[0] == 'write']
             capacity[1][:] = schedule
             assert rebuilt.call(pair.symbols['npu_tunnel_receive_step']) == 1
-            assert struct.unpack('<II', rebuilt.cpu.mem_read(pair.symbols['ipv4_submission'] + 80, 8)) == (
+            assert struct.unpack('<II', rebuilt.cpu.mem_read(pair.symbols['tunnel_submission'] + 28, 8)) == (
                 expected_next, 2)
             first_after = bytes(rebuilt.cpu.mem_read(packets[0], lengths[0]))
             assert first_after == stock.cpu.mem_read(packets[0], lengths[0])
@@ -137,7 +147,7 @@ def tunnel_ipv4_following_cases(pair, code, globals_base, command):
             pending = bytes(rebuilt.cpu.mem_read(pair.symbols['reassembly_pending'] + 12, 12))
             assert (pending == bytes(12)) == bool(expected_next)
             for index in range(expected_next):
-                assert rebuilt.cpu.mem_read(pair.symbols['ipv4_submission'] + index * 40, 12) == bytes(12)
+                assert rebuilt.cpu.mem_read(pair.symbols['tunnel_submission'] + index * 8, 8) == bytes(8)
             rebuilt.cpu.mem_write(command, struct.pack('<4I', 6, 0, 2, 0xffffffff))
             before = len(logs[1])
             assert rebuilt.call(pair.symbols['npu_tunnel_dispatch'], command, 16) == 0
@@ -170,9 +180,9 @@ def tunnel_ipv4_following_cases(pair, code, globals_base, command):
             assert [event for event in logs[1] if event[0] == 'write'] == expected_writes
             assert queues[1] == [0x6000]
             assert rebuilt.cpu.mem_read(packets[0], lengths[0]) == first_after
-            assert rebuilt.cpu.mem_read(pair.symbols['ipv4_submission'] + 80, 8) == bytes(8)
+            assert rebuilt.cpu.mem_read(pair.symbols['tunnel_submission'] + 28, 8) == bytes(8)
             for index in range(2):
-                assert rebuilt.cpu.mem_read(pair.symbols['ipv4_submission'] + index * 40, 12) == bytes(12)
+                assert rebuilt.cpu.mem_read(pair.symbols['tunnel_submission'] + index * 8, 8) == bytes(8)
             assert rebuilt.cpu.mem_read(pair.symbols['reassembly_pending'] + 12, 12) == bytes(12)
             queues[1].clear()
             receiving[1] = True
@@ -180,6 +190,95 @@ def tunnel_ipv4_following_cases(pair, code, globals_base, command):
             assert rebuilt.call(pair.symbols['npu_tunnel_receive_step']) == 0xffffffff
             assert logs[1][before:] == [('read', 0x1ec1206c, 4, 0x100)]
             cases += 1
+    return cases, guards
+
+
+def tunnel_ipv6_following_cases(pair, code, globals_base, command):
+    cases, guards = 0, 0
+    step = pair.symbols['npu_tunnel_receive_step']
+    pending = pair.symbols['reassembly_pending']
+    for ether, first_off, last_off in ((0x86dd, 14, 14), (0x8864, 22, 22), (0x8100, 26, 26)):
+        for tail in (1, 7, 8, 1433):
+            for stall in (None, 0, 1, 2):
+                stock, rebuilt, logs, queues, capacity, _, packets, lengths = following_fixture(
+                    pair, code, command, 48, first_off, last_off, 1440, tail, ether, ipv6=True)
+                assert stock_following(code, command, stock, lengths[1], packets[1]) == 0
+                expected = [e for e in logs[0] if e[0] == 'write']
+                assert len(expected) == 21
+                if stall is not None:
+                    capacity[1][:] = [1] * stall + [0]
+                    assert rebuilt.call(step) == 1
+                    assert [e for e in logs[1] if e[0] == 'write'] == expected[:7 * stall]
+                    assert (rebuilt.cpu.mem_read(pending, 12) == bytes(12)) == bool(stall)
+                    queues[1].append(0x17000)
+                    rebuilt.cpu.mem_write(command, struct.pack('<IIII', 6, 0, 2, 0))
+                    before = len(logs[1])
+                    assert rebuilt.call(pair.symbols['npu_tunnel_dispatch'], command, 16) == 0
+                    assert rebuilt.call(step) == 1
+                    assert logs[1][before:] == [('read', 0x1ec1206c, 4, 0)]
+                    capacity[1][:] = [1] * (3 - stall)
+                    guards += 1
+                assert rebuilt.call(step) == 0
+                assert [e for e in logs[1] if e[0] == 'write'] == expected
+                assert queues[1] == ([] if stall is None else [0x17000])
+                if stall is None:
+                    assert logs[0] == logs[1]
+                for packet, length in zip(packets, lengths):
+                    assert stock.cpu.mem_read(packet, length) == rebuilt.cpu.mem_read(packet, length)
+                assert rebuilt.cpu.mem_read(pending, 12) == stock.cpu.mem_read(globals_base + 0x3780, 12) == bytes(12)
+                cases += 1
+
+    # A mismatched tail is returned without consuming or modifying the head.
+    for byte, replacement in ((44, b'\xff'), (47, b'\xff'), (42, b'\x00\x08'),
+                              (8, b'\xff'), (39, b'\xff'), (40, b'\x06'),
+                              (4, b'\xff\xff'), (4, b'\x00\x08'), (0, b'\x40'),
+                              (42, b'\x00\x19')):
+        stock, rebuilt, logs, _, _, _, packets, lengths = following_fixture(
+            pair, code, command, 48, 14, 14, 24, 17, 0x86dd, ipv6=True)
+        for trace in (stock, rebuilt):
+            trace.cpu.mem_write(packets[1] + 46 + byte, replacement)
+        head = bytes(rebuilt.cpu.mem_read(packets[0], lengths[0]))
+        owner = bytes(rebuilt.cpu.mem_read(pending, 12))
+        assert rebuilt.call(step) == 0
+        writes = [e for e in logs[1] if e[0] == 'write']
+        assert len(writes) == 7 and writes[1][3] == 0xc2000007
+        assert writes[-1][3] == packets[1] & 0x1fffffff
+        assert rebuilt.cpu.mem_read(pending, 12) == owner
+        assert rebuilt.cpu.mem_read(packets[0], lengths[0]) == head
+        if byte in (44, 47) or (replacement == b'\x00\x08' and byte == 42):
+            assert stock_following(code, command, stock, lengths[1], packets[1]) == 0
+            assert logs[0] == logs[1]
+            cases += 1
+        guards += 1
+    for ether, tail, accepted in ((0x86dd, 71, True), (0x86dd, 72, False),
+                                 (0x8864, 29, True), (0x8864, 30, False)):
+        # IPv6 payload is at most 65535; PPPoE must include another 42 bytes.
+        stock, rebuilt, logs, _, _, _, packets, lengths = following_fixture(
+            pair, code, command, 48, 22, 22, 65464, tail, ether, ipv6=True)
+        owner = bytes(rebuilt.cpu.mem_read(pending, 12))
+        assert rebuilt.call(step) == 0
+        writes = [e for e in logs[1] if e[0] == 'write']
+        if accepted:
+            assert stock_following(code, command, stock, lengths[1], packets[1]) == 0
+            assert logs[0] == logs[1] and len(writes) == 21
+            assert rebuilt.cpu.mem_read(packets[0] + 58, 2) == struct.pack('>H', 65464 + tail)
+            cases += 1
+        else:
+            assert len(writes) == 7 and writes[1][3] == 0xc2000007
+            assert rebuilt.cpu.mem_read(pending, 12) == owner
+            guards += 1
+    _, rebuilt, logs, _, _, _, packets, _ = following_fixture(
+        pair, code, command, 48, 22, 22, 32, 24, 0x8864, ipv6=True)
+    # Both buffers have trailing bytes outside their declared IPv6 payloads.
+    rebuilt.cpu.mem_write(packets[0] + 58, struct.pack('>H', 8 + 24))
+    rebuilt.cpu.mem_write(packets[1] + 58, struct.pack('>H', 8 + 7))
+    rebuilt.cpu.mem_write(packets[1] + 96, struct.pack('>H', 24))
+    assert rebuilt.call(step) == 0
+    writes = [e[3] for e in logs[1] if e[0] == 'write']
+    assert len(writes) == 21 and writes[2] == 0xc0324900
+    assert writes[7] == 24 << 16 | 102 and writes[14] == 7 << 16 | 102
+    assert rebuilt.cpu.mem_read(packets[0] + 58, 2) == struct.pack('>H', 31)
+    guards += 1
     return cases, guards
 
 
@@ -523,6 +622,8 @@ def tunnel_reassembly_cases(pair, code, globals_base, command):
                     if protocol == 0:
                         struct.pack_into('>H', payload, header + 6, 0x2000)
                     else:
+                        payload[header] = 0x60
+                        struct.pack_into('>H', payload, header + 4, 88)
                         payload[header + 6] = 44
                         payload[header + 40] = 17
                         struct.pack_into('>H', payload, header + 42, 1)
