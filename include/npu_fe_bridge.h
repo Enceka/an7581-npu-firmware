@@ -124,6 +124,11 @@ int npu_native_fe_complete_pair(uint32_t pair_index);
 
 #if NPU_CT_FE_PIPELINE
 #define NPU_FE_PIPE_DEPTH 8u
+uint32_t npu_fe_buffered_count(void);
+void npu_fe_buffer_full_fifo(struct npu_fe_owner *owner);
+#if NPU_CT_FE_NATIVE
+void npu_native_fe_buffer_full_fifo(struct npu_fe_owner *owner);
+#endif
 struct npu_fe_pipe_entry {
     uint32_t start_tick;
     uint32_t target_cmd;

@@ -88,6 +88,27 @@ int npu_fe_bridge_init_finish(uint32_t elapsed_ms)
     return 0;
 }
 
+#if NPU_CT_FE_PIPELINE
+static uint32_t fe_rx_tokens[8];
+static uint32_t fe_rx_buffered;
+static volatile uint32_t fe_rx_full_batches;
+
+uint32_t npu_fe_buffered_count(void) { return fe_rx_buffered; }
+
+/* Only hart7 pops. Keep packet storage in the pool and hand the tokens to
+ * the usual admission path in FIFO order when completions free up. */
+void npu_fe_buffer_full_fifo(struct npu_fe_owner *owner)
+{
+    if (fe_rx_buffered || (npu_mmio_read32(BRIDGE_RX_STATUS) & 255u) < 8u)
+        return;
+    for (unsigned i = 8; i; --i)
+        fe_rx_tokens[i - 1u] = npu_mmio_read32(BRIDGE_RX_FIFO);
+    fe_rx_buffered = 8u;
+    ++fe_rx_full_batches;
+    owner->rx_count = 0u;
+}
+#endif
+
 int npu_fe_owner_take(struct npu_fe_owner *owner)
 {
     if (!owner || owner->phase == NPU_FE_FAULT)
@@ -96,12 +117,20 @@ int npu_fe_owner_take(struct npu_fe_owner *owner)
         return owner->phase == NPU_FE_HELD ? 2 : NPU_TUNNEL_RETRY;
     if (!fe_bridge_initialized)
         return NPU_TUNNEL_RETRY;
-    if (owner->rx_count == 0u)
-        owner->rx_count = npu_mmio_read32(BRIDGE_RX_STATUS) & 0xffu;
-    if (owner->rx_count == 0u)
-        return 0;
-    uint32_t packet = npu_mmio_read32(BRIDGE_RX_FIFO) | PACKET_START;
-    --owner->rx_count;
+    uint32_t packet;
+#if NPU_CT_FE_PIPELINE
+    if (fe_rx_buffered) {
+        packet = fe_rx_tokens[--fe_rx_buffered] | PACKET_START;
+    } else
+#endif
+    {
+        if (owner->rx_count == 0u)
+            owner->rx_count = npu_mmio_read32(BRIDGE_RX_STATUS) & 0xffu;
+        if (owner->rx_count == 0u)
+            return 0;
+        packet = npu_mmio_read32(BRIDGE_RX_FIFO) | PACKET_START;
+        --owner->rx_count;
+    }
     owner->packet = packet;
     owner->phase = NPU_FE_FAULT;
     /* The entire 64-KiB pool is known; no per-slot capacity is assumed. */
@@ -575,6 +604,16 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
         return fe_completion_poll(ticks_10ms);
 #endif
     if (fe_runtime_owner.phase == NPU_FE_EMPTY) {
+#if NPU_CT_FE_PIPELINE
+        if (npu_fe_pipeline_stats.depth >= NPU_FE_PIPE_DEPTH) {
+#if NPU_CT_FE_NATIVE
+            npu_native_fe_buffer_full_fifo(&fe_runtime_owner);
+#else
+            npu_fe_buffer_full_fifo(&fe_runtime_owner);
+#endif
+            return NPU_TUNNEL_RETRY;
+        }
+#endif
         if (!npu_fe_control.enabled) {
             if (npu_fe_control.quiesced)
                 return 0;
@@ -584,6 +623,9 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
 #endif
             uint32_t status = npu_mmio_read32(BRIDGE_RX_STATUS);
             if (!(status & 255u) && ((status >> 8u) & 255u) == 8u &&
+#if NPU_CT_FE_PIPELINE
+                !fe_rx_buffered &&
+#endif
                 npu_mmio_read32(POOL_FREE) == fe_pool_initial_free) {
                 if (!fe_quiet) {
                     fe_quiet = 1u;
@@ -600,8 +642,6 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
 #if NPU_CT_FE_PIPELINE
         /* Respect bounded pipeline depth and free TXCMD slots; keep draining
          * incoming packets even while earlier frames are awaiting RXMBI. */
-        if (npu_fe_pipeline_stats.depth >= NPU_FE_PIPE_DEPTH)
-            return NPU_TUNNEL_RETRY;
 #if NPU_CT_ETH_RETURN
         /* The single ER request still owns the previous token until its
          * release command retires. Leave the next token in the FIFO. */

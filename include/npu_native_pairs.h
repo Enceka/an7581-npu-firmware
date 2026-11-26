@@ -372,6 +372,9 @@ static uint32_t native_mailbox(uint32_t function, uint32_t address,
     /* Snapshot the real producer queue under the same lock as FIFO pop.
      * A new pair cannot relabel an already queued FE token. */
     state->fe_quarantine = npu_mmio_read32(0x1ec1206cu) & 255u;
+#if NPU_CT_FE_PIPELINE
+    state->fe_quarantine += npu_fe_buffered_count();
+#endif
 #endif
     if (!wired_source)
         state->quarantine[src_selector] = wifi_rx_rings[src_selector].count;
@@ -518,6 +521,17 @@ static bool native_packet_supported(uintptr_t ethernet, uint32_t available)
 }
 
 #if NPU_CT_FE_NATIVE
+#if NPU_CT_FE_PIPELINE
+void npu_native_fe_buffer_full_fifo(struct npu_fe_owner *owner)
+{
+    uint32_t granted;
+    uintptr_t lock = native_lock(&granted);
+    if (granted) {
+        npu_fe_buffer_full_fifo(owner);
+        native_unlock(lock);
+    }
+}
+#endif
 int npu_native_fe_take(struct npu_fe_owner *owner)
 {
     uint32_t granted;
