@@ -614,8 +614,8 @@ The word-copy profile cut the number of loads and stores for a full FE
 snapshot from 96 each to 24 each. The forward mean rose 12.3% in this
 two-boot comparison and the reverse mean fell 5.9%. The active snapshots
 recorded 1921.5 to 2401.9 Mbit/s AP TX PHY and varying retransmissions.
-The three-run 1650 Mbit/s forward gate remains open. At the last word-copy
-sample, submitted and completed were both 7,248,811, with zero inflight,
+The three-run 1650 Mbit/s forward gate remains open. At the end of the word-copy
+benchmark, submitted and completed were both 7,248,811, with zero inflight,
 faults and drops, and a peak queue depth of one.
 
 On `42c6d3e`, Mac Wi-Fi to phone (same radio, direct native bridge) averaged
@@ -628,3 +628,28 @@ removed. The earlier routed reference remains 1653.214 / 1046.006 Mbit/s.
 Raw measurements: `ordinary-pipeline-abi3/{board-lan-p1,board-wlan-p1}`
 and `ordinary-pipeline-wordcap/{board-lan-p1,board-samples}` under the
 2026-11-26 private PON trial, plus `abi3-pipe-phone-nat-control-1795702233482086000`.
+
+After the benchmark, `2f72486` fell back to CPU at uptime 436 s. The oldest
+of eight native frames timed out waiting for RXMBI. The input FIFO held
+eight tokens and TX still had three free slots. The latest frame was IPv6/UDP;
+the oldest was 128 bytes. See `ordinary-pipeline-wordcap/board-samples/fault-analysis.md`.
+
+`c6b9ea7` drains a full input FIFO into eight software slots while eight
+completions are outstanding. The RV32 replay covered draining, continued
+stall, pair replacement and quiesce. On HG5585F the following values use
+three 20-second receiver measurements per direction, omitting no warm-up.
+
+| Direct bridge | Forward Mbit/s (three runs) | Mean | Reverse Mbit/s (three runs) | Mean |
+| --- | --- | ---: | --- | ---: |
+| Mac LAN1 to phone, P1 | 1499.146, 1323.567, 1519.690 | 1447.468 | 691.037, 856.944, 553.613 | 700.531 |
+| Mac LAN1 to phone, P4 | 1290.688, 1357.080, 1309.132 | 1318.967 | 790.690, 827.538, 817.841 | 812.023 |
+| Mac Wi-Fi to phone, P1 | 661.467, 566.482, 628.468 | 618.806 | 530.459, 564.529, 626.262 | 573.750 |
+
+Each run recorded both directed native rows during traffic. At uptime
+822 s the same boot still reported policy generation 41, allowed=1 failed=0.
+A subsequent sample had 14,459,655 submissions and as many completions,
+zero faults, drops and inflight, peak depth one and zero full-FIFO batches.
+The board check for recovery from a full FIFO remains open. The post-WLAN
+HTTPS check on the Mac Wi-Fi interface returned 200. Evidence: the `lan-p1`,
+`lan-p4`, `wlan-p1`, `post-wlan-wan-check` and `board-samples` directories
+under `ordinary-pipeline-rxspill`.
