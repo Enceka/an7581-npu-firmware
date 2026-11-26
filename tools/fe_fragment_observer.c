@@ -1,5 +1,4 @@
-/* Read the sequence-published capture from the matching RV32 ELF. Only emit
- * descriptor words for marked ICMP from the requested source/destination. */
+/* Read the sequence-published capture from the matching RV32 ELF. */
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -8,6 +7,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include "fe_service_marker.h"
 
 #ifndef CAPTURE_OFFSET
 #error Define CAPTURE_OFFSET from the loaded ELF npu_fe_last_capture symbol
@@ -19,6 +19,7 @@ static unsigned be16(const unsigned char *p) { return p[0] * 256u + p[1]; }
 
 struct sample {
     uint32_t seq, frame, id, frag, iplen, desc[8];
+    struct fe_service_marker marker;
 };
 
 static void report_rings(const volatile uint32_t *qdma, const char *phase)
@@ -34,27 +35,38 @@ int main(int argc, char **argv)
 {
     struct in_addr src, dst;
     const unsigned char marker[] = {0x4e, 0x50, 0x55, 0x46, 0x52, 0x41, 0x47, 0x31};
-    if (argc != 3 || inet_pton(AF_INET, argv[1], &src) != 1 ||
-        inet_pton(AF_INET, argv[2], &dst) != 1) return 2;
+    unsigned run = 0;
+    int service = argc == 5 && !strcmp(argv[1], "--service-run");
+    if (service && (strlen(argv[2]) != 8 || strspn(argv[2], "0123456789abcdefABCDEF") != 8 ||
+                    sscanf(argv[2], "%x", &run) != 1)) return 2;
+    if ((!service && argc != 3) || inet_pton(AF_INET, argv[argc - 2], &src) != 1 ||
+        inet_pton(AF_INET, argv[argc - 1], &dst) != 1) return 2;
     int fd = open("/dev/mem", O_RDONLY | O_SYNC);
     if (fd < 0) return 3;
     void *page = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0x1e903000);
-    void *fe = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0x1fb52000);
-    void *qdma = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0x1fb54000);
+    void *fe = service ? NULL : mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0x1fb52000);
+    void *qdma = service ? NULL : mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0x1fb54000);
     close(fd);
     if (page == MAP_FAILED || fe == MAP_FAILED || qdma == MAP_FAILED) return 4;
-    unsigned force_port = ((const volatile uint32_t *)fe)[0x10 / 4];
-    munmap(fe, 4096);
     const volatile uint32_t *cap = (const volatile uint32_t *)page + CAPTURE_OFFSET / 4;
     struct timespec start, now;
     struct sample records[64];
     unsigned count = 0;
-    uint32_t last = cap[0];
+    uint32_t last = cap[0] & ~1u;
     if (clock_gettime(CLOCK_MONOTONIC, &start)) return 5;
-    printf("ready force_port=%08x\n", force_port);
-    report_rings(qdma, "before");
+    if (service) {
+        printf("ready service-run=%08x udp4_src=%s udp4_dst=%s\n", run, argv[3], argv[4]);
+    } else {
+        printf("ready force_port=%08x\n", ((const volatile uint32_t *)fe)[0x10 / 4]);
+        munmap(fe, 4096);
+        report_rings(qdma, "before");
+    }
     fflush(stdout);
     do {
+        if (service) {
+            const struct timespec interval = {.tv_nsec = 1000000};
+            nanosleep(&interval, NULL);
+        }
         uint32_t seq = cap[0];
         if ((seq & 1) || last == seq) continue;
         __sync_synchronize();
@@ -65,6 +77,16 @@ int main(int argc, char **argv)
         last = seq;
         const unsigned char *p = (const unsigned char *)&words[12];
         unsigned bytes = words[11];
+        if (service) {
+            struct sample *sample = &records[count];
+            if (words[2] != (words[3] & 0xffffu) ||
+                !fe_service_marker(p, bytes, words[2], &src, &dst, run, &sample->marker)) continue;
+            sample->seq = seq;
+            sample->frame = words[2];
+            memcpy(sample->desc, &words[3], sizeof(sample->desc));
+            ++count;
+            continue;
+        }
         if (bytes > 96 || bytes < 42 || be16(p + 12) != 0x0800 || p[14] != 0x45 ||
             p[23] != 1 || memcmp(p + 26, &src, 4) || memcmp(p + 30, &dst, 4)) continue;
         for (unsigned i = 34; i + sizeof(marker) <= bytes; ++i) {
@@ -80,15 +102,23 @@ int main(int argc, char **argv)
         }
     } while (count < 64 && !clock_gettime(CLOCK_MONOTONIC, &now) &&
              now.tv_sec - start.tv_sec < 5);
-    report_rings(qdma, "after");
-    munmap(qdma, 4096);
+    if (!service) {
+        report_rings(qdma, "after");
+        munmap(qdma, 4096);
+    }
     for (unsigned i = 0; i < count; ++i) {
         const struct sample *s = &records[i];
-        printf("seq=%u frame=%u ipid=%04x frag=%04x iplen=%u desc=",
-               s->seq, s->frame, s->id, s->frag, s->iplen);
+        if (service)
+            printf("run=%08x sample=%u udp4=%s:%u,%s:%u seq=%u frame=%u desc=",
+                   run, s->marker.sample_id, argv[3], s->marker.sport, argv[4],
+                   s->marker.dport, s->seq, s->frame);
+        else
+            printf("seq=%u frame=%u ipid=%04x frag=%04x iplen=%u desc=",
+                   s->seq, s->frame, s->id, s->frag, s->iplen);
         for (unsigned w = 0; w < 8; ++w)
             printf("%s%08x", w ? "," : "", s->desc[w]);
         putchar('\n');
     }
+    if (service) printf("samples=%u limit=64\n", count);
     return munmap(page, 4096) != 0;
 }

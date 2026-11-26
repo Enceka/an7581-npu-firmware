@@ -64,6 +64,14 @@ FE `REG_IP_FRAG_FP`（物理 `0x1fb52010`）读数为 `0x001600c3`。低半字�
 
 2026-11-27 在同一启动上额外发送三个 2000 字节 Echo，三个均收到回复，三个尾片均为 FE 类型 0。采样前后 QDMA0 的 ring 21 和 ring 22 容量各 32 项，CPU/DMA 索引均为 `31/2`。原厂 QDMA 收包函数按 ring 21/op1 和 ring 22/op2 分派，板测后续应在有匹配原厂隧道表和流表的场景中同步采样这些环、FE 描述符和接收端报文。原始数据见工作区 `build/stock-frag-route.ope0pO/{board.txt,ping.log,verified.json}`。
 
+### PON 与有线回环的原始 FE32 配对取样
+
+使用上述匹配 ELF 编译的观察器运行 `./fe_fragment_observer --service-run 7b2a605c 192.0.2.1 198.51.100.2`（批次和地址按现场替换）。此模式只映射捕获页，使用固件在 FIFO 取包后、普通转发或隧道分派前发布的 8 个原始描述符字和最多 96 字节的帧头；约每毫秒轮询一次，窗口至多五秒，最多记录 64 个匹配样本。每行包括实际 UDP 五元组、批次、包号、发布序号、帧长和按原序输出的八个字。
+
+发送端固定 IPv4 源/目的地址和 UDP 端口，UDP 载荷以 `struct.pack('!8sII', b'FE32OBS1', run, sample_id)` 开头；每轮更换批次，包号在该批次内唯一。支持普通以太网及一至两层 802.1Q/802.1ad、无选项且未分片的 IPv4。将包号与独立的发送清单关联：两个已知光侧业务和一组普通以太网 GDM2 回环各使用不同包号，按交错顺序低速发送。业务号来自发送配置，包标记只用于关联；另记接收端计数、板上启动 ID、镜像摘要和入口规则。未映射业务单列 CPU/丢弃计数。单槽快照可被下一包覆盖，缺失的包号按未采到记录。保持全部八字为原始数据，跨组检查服务值与有效条件。
+
+在开发机运行 `cc -std=c11 -Wall -Wextra -Werror tests/fe_service_marker_test.c -o /tmp/fe-service-marker-test && /tmp/fe-service-marker-test` 可验证同五元组标记关联、不同 VLAN 层数、旧批次、截短、分片及不一致长度的过滤。
+
 ### 分段提交原语
 
 通道 7 的跟踪入口 `npu_tunnel_accept_tracked`、`npu_tunnel_resume_tracked`、`npu_tunnel_flush_tracked` 由同一所有者传入累计目标 `(RXCMD, RXMBI)`。每次成功写门铃才增加命令目标；队列满或锁忙时只保留之前已写入的部分。IPv4 两片为 `op0,op0`（2 条命令、1 个输出包）；IPv6 为 `op1,op0,op0`（3、1）：第一条保留首片供第二条使用，尾片在第三条消费。`op2` 归还缓冲区为（1、0）；保存首片尚无命令，为（0、0）。这两种重组没有 `op5`；普通 FE 短帧的 `op0,op5` 使用另一个保留的填充源。
