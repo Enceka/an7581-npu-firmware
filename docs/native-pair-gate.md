@@ -653,3 +653,24 @@ The board check for recovery from a full FIFO remains open. The post-WLAN
 HTTPS check on the Mac Wi-Fi interface returned 200. Evidence: the `lan-p1`,
 `lan-p4`, `wlan-p1`, `post-wlan-wan-check` and `board-samples` directories
 under `ordinary-pipeline-rxspill`.
+
+`a277afe` reads a MAC pair in three aligned words on FE and four loads on
+halfword-aligned WLAN packets (previously six loads for either). All four
+alignments retain the 12-byte read boundary in the RV32 trace. The ordinary
+RAM image on HG5585F produced these single-stream results (same endpoints
+and 20 s protocol as above):
+
+| Direct bridge | Forward Mbit/s (three runs) | Mean | Reverse Mbit/s (three runs) | Mean |
+| --- | --- | ---: | --- | ---: |
+| Mac LAN1 to phone | 1519.196, 1347.445, 1582.902 | 1483.181 | 662.114, 743.283, 720.153 | 708.517 |
+| Mac Wi-Fi to phone | 743.516, 639.503, 696.583 | 693.201 | 609.450, 619.975, 631.772 | 620.399 |
+
+Both directed native rows were bound in all twelve intervals. The wired
+forward mean rose 35.713 Mbit/s across the two boots; the ranges overlap
+and the prior 1653.214 Mbit/s routed result remains the reference. The LAN
+benchmark ended with 7,711,103 FE submissions and completions. After WLAN
+the counts were 7,711,480, zero inflight, faults and drops; peak depth one,
+zero full-FIFO batches, Wi-Fi HTTPS 200. WLAN `tx_stats` before/after each
+interval recorded 40 to 214 BA misses and 376,710 to 478,940 successful
+single-user MPDUs on the entire 5 GHz radio. These counters include other
+stations. Raw results and radio snapshots are in `ordinary-pipeline-macwords/`.
