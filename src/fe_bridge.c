@@ -597,6 +597,12 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
          * incoming packets even while earlier frames are awaiting RXMBI. */
         if (npu_fe_pipeline_stats.depth >= NPU_FE_PIPE_DEPTH)
             return NPU_TUNNEL_RETRY;
+#if NPU_CT_ETH_RETURN
+        /* The single ER request still owns the previous token until its
+         * release command retires. Leave the next token in the FIFO. */
+        if (npu_er_active())
+            return NPU_TUNNEL_RETRY;
+#endif
 #endif
         int result;
 #if NPU_CT_FE_NATIVE

@@ -389,8 +389,15 @@ def test_pon_16bit_gem_isolation_and_er(pair):
     assert t.step() == 1  # hart7 queues ER request
     t.run_hart3_er_service()  # hart3 copies frame to host ER ring with ER_SERVICE_VALID | gem
     assert t.step() == 1  # hart7 submits op2 drop and enters pipeline
+    # The host already has its copy, but the release command is outstanding.
+    # A different queued token cannot borrow the singleton ER request.
+    t.inject_pon(spoof_pkt, gem=gem_cases[-1])
+    assert t.step() == 1 and len(t.rx) == 1
     t.consume()
-    assert t.step() == 0  # drop has expected_packets=0, retires immediately!
+    assert t.step() == 1 and len(t.rx) == 0
+    t.consume()
+    t.emit()
+    assert t.step() == 0
 
     # Inspect host ER ring slot 0
     er_ctrl = struct.unpack("<16I", bytes(t.r.cpu.mem_read(t.er_dma, 64)))
