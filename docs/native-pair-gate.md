@@ -579,3 +579,22 @@ reference started at 2401.9 Mbps AP TX (160 MHz, HE MCS 11, two streams).
 Target three consecutive direct forward runs at or above 1650 Mbps each at
 the receiver, with active native bindings, FE completions advancing, no new
 faults or drops, and zero inflight after drain. Report reverse separately.
+
+## HG5585F ordinary IFC: channel 7 completion backlog (2026-11-26)
+
+The current ordinary-IFC RAM boot had already switched to CPU before the
+897.37/299.10 Mbit/s LAN1/phone bridge measurements. Read-only sampling of
+the first-fault SRAM in the matching `0c22adc3` payload recorded a 164-byte
+IPv6 native frame (descriptor control `0x270`, destination PSE4, source 24).
+In 100 ticks channel 7 RXCMD rose from 679810 to 679811 while RXMBI stayed
+at 679810. The global counts agreed; RX held eight tokens, eight TX command
+slots were free, and the buffer pool had 24 free entries. The IPv6 frame is
+the frame held at the timeout; the later benchmark used IPv4.
+
+`tools/fe_fifo_backlog_diff.py` replays that queue and counter schedule on
+both ELFs. The single-owner build enters WAIT_PACKET timeout with eight
+still queued. The eight-entry pipeline pops seven more frames before its
+first completion, retains the ninth in the FIFO, and accepts it once one
+RXMBI arrives. All nine are then released exactly once. RXMBI timing and
+the contents of the eight trailing frames are modeled; repeat the LAN1
+test on the board to measure throughput and hardware completion timing.
