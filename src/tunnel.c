@@ -216,8 +216,12 @@ static int ipv4_following(uint32_t length, uint32_t packet, uint32_t offset)
     uint32_t first_length = reassembly_pending[1].length;
     uint32_t first_header = first_packet + 32u + first_offset;
     uint32_t header = packet + 32u + offset;
-    if (npu_mmio_read16(first_header + 4u) != npu_mmio_read16(header + 4u))
+    if (npu_mmio_read16(first_header + 4u) != npu_mmio_read16(header + 4u) ||
+        npu_mmio_read8(first_header + 9u) != npu_mmio_read8(header + 9u))
         return -1;
+    for (uint32_t pos = 12u; pos < 20u; ++pos)
+        if (npu_mmio_read8(first_header + pos) != npu_mmio_read8(header + pos))
+            return -1;
     uint32_t header_bytes = (npu_mmio_read8(first_header) & 15u) * 4u;
     uint32_t total = network_half(npu_mmio_read16(first_header + 2u));
     uint32_t fragment_offset = network_half(npu_mmio_read16(header + 6u));

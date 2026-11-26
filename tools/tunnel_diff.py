@@ -171,7 +171,7 @@ def tunnel_ipv4_following_cases(pair, code, globals_base, command):
                         pair.symbols['reassembly_pending'] + 12, 12) == bytes(12)
                     assert rebuilt.cpu.mem_read(pair.symbols['tunnel_submission'] + 28, 8) == bytes(8)
                     cases += 1
-    for failure in ('id', 'offset', 'no_pending', 'short_ihl', 'short_total',
+    for failure in ('id', 'offset', 'no_pending', 'source', 'destination', 'protocol', 'short_ihl', 'short_total',
                     'first_truncated', 'no_payload', 'total_overflow', 'first_length_overflow'):
         first_payload = 65488 if failure == 'total_overflow' else 96
         following_payload = 0 if failure == 'no_payload' else 72
@@ -182,6 +182,9 @@ def tunnel_ipv4_following_cases(pair, code, globals_base, command):
         for trace in (stock, rebuilt):
             if failure == 'id':
                 trace.cpu.mem_write(packets[1] + 50, struct.pack('>H', 0x4321))
+            elif failure in ('source', 'destination', 'protocol'):
+                field = {'source': 15, 'destination': 19, 'protocol': 9}[failure]
+                trace.cpu.mem_write(packets[1] + 46 + field, b'\x11')
             elif failure == 'offset':
                 trace.cpu.mem_write(packets[1] + 52, struct.pack('>H', 13))
             elif failure == 'no_pending':
