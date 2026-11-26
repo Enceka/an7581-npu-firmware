@@ -104,8 +104,12 @@ struct npu_fe_capture {
     uint32_t frame_bytes;
     uint32_t descriptor[8];
     uint32_t payload_bytes;
-    uint8_t payload[96];
+    union {
+        uint8_t payload[96];
+        uint32_t payload_words[24];
+    };
 };
+_Static_assert(sizeof(struct npu_fe_capture) == 144u, "FE capture SRAM ABI");
 extern volatile struct npu_fe_capture npu_fe_last_capture;
 
 #if NPU_CT_FE_NATIVE

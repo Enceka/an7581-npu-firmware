@@ -524,7 +524,12 @@ static void fe_capture(void)
     if (bytes > sizeof(npu_fe_last_capture.payload))
         bytes = sizeof(npu_fe_last_capture.payload);
     npu_fe_last_capture.payload_bytes = bytes;
-    for (uint32_t offset = 0u; offset < bytes; ++offset)
+    /* FIFO admission checked packet alignment; never read past a short frame. */
+    uint32_t offset = 0u;
+    for (; offset + 4u <= bytes; offset += 4u)
+        npu_fe_last_capture.payload_words[offset / 4u] =
+            npu_mmio_read32(fe_runtime_owner.packet + 32u + offset);
+    for (; offset < bytes; ++offset)
         npu_fe_last_capture.payload[offset] =
             npu_mmio_read8(fe_runtime_owner.packet + 32u + offset);
     npu_io_fence();
