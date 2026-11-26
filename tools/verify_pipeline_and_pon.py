@@ -557,6 +557,120 @@ def test_ipv4_fragment_identity(pair):
     return {'ipv4_slots': 4, 'datagrams_compared_in_full': 8, 'orphan_slots_drained': 4}
 
 
+def test_ipv4_ordered_fragments(pair):
+    def datagram(start, size, more, ident=12345):
+        frame_bytes = bytearray(frame(4, 34 + size, proto=253))
+        frame_bytes[34:] = bytes((13 * pos + ident) & 255 for pos in range(start, start + size))
+        struct.pack_into('!HH', frame_bytes, 18, ident, (0x2000 if more else 0) | start // 8)
+        frame_bytes[24:26] = bytes(2)
+        total = sum(struct.unpack_from('!10H', frame_bytes, 14))
+        while total >> 16:
+            total = (total & 0xffff) + (total >> 16)
+        struct.pack_into('!H', frame_bytes, 24, total ^ 0xffff)
+        return bytes(frame_bytes)
+
+    def fragment(t, start, size, more, ident=12345):
+        frame_bytes = datagram(start, size, more, ident)
+        token, _ = t.inject(frame_bytes)
+        t.r.cpu.mem_write(token, struct.pack('<II', len(frame_bytes) | 14 << 20 | 1 << 27, 2 << 28))
+        return token
+
+    def setup():
+        t = PipelineHarness(pair)
+        t.arm()
+        assert t.command(1) == (0, 63)
+        return t
+
+    def drain_with_stalls(t, tokens, release):
+        pops = t.pops
+        for token in tokens:
+            t.slots = 0
+            assert t.step() == 1 and not t.pending and t.pops == pops
+            t.slots = 1
+            assert t.step() == 1 and t.pops == pops and len(t.pending) == 1
+            addr, _, info = t.pending[0]
+            assert (addr, info >> 24 & 7) == (token, 2 if release else 0)
+            t.consume()
+        t.slots = 8
+
+    for pieces in (3, 4, 5):
+        t = setup()
+        accepted = min(pieces, 4)
+        tokens = []
+        for i in range(accepted):
+            tokens.append(fragment(t, i * 40, 40, i + 1 < pieces))
+            t.slots = 0
+            assert t.step() == (1 if i + 1 == accepted else 0)
+            assert not t.published and t.pops == i + 1
+        normal = packet(4, tcp=True, size=128)
+        t.inject(normal)
+        drain_with_stalls(t, tokens, release=pieces == 5)
+        assert all(t.releases[token] == 1 for token in tokens)
+        if pieces != 5:
+            assert t.outputs[0][32:] == datagram(0, pieces * 40, False)
+            t.emit()
+        else:
+            assert not t.outputs
+        assert t.step() == 1
+        t.consume()
+        t.emit()
+        assert t.step() == 0 and t.outputs[-1][32:] == normal
+        if pieces == 5:
+            orphan = fragment(t, 160, 40, False)
+            assert t.step() == 1
+            t.consume()
+            assert t.step() == 0 and t.releases[orphan] == 1
+        assert not t.accesses and not t.owned and not t.control()[2]
+
+    t = setup()
+    keys = (10, 11, 12, 13)
+    for start, size in ((0, 40), (40, 48), (88, 32)):
+        for ident in keys:
+            fragment(t, start, size, True, ident)
+            assert t.step() == 0
+    for start in (40, 128):
+        invalid = fragment(t, start, 32, start == 40, keys[0])
+        assert t.step() == 1 and len(t.pending) == 1 and t.pending[0][0] == invalid
+        t.consume()
+        assert t.step() == 0 and not t.outputs and t.releases[invalid] == 1
+    for ident in reversed(keys):
+        fragment(t, 120, 37, False, ident)
+        assert t.step() == 1 and len(t.pending) == 4
+        for _ in range(4): t.consume()
+        assert t.outputs[-1][32:] == datagram(0, 157, False, ident)
+        t.emit()
+        assert t.step() == 0
+    assert len(t.outputs) == 4 and not t.owned and not t.accesses
+
+    # Replacement and shutdown must release all middles, including when op2 stalls.
+    t = setup()
+    chain = []
+    for i in range(3):
+        chain.append(fragment(t, i * 40, 40, True))
+        assert t.step() == 0
+    new = fragment(t, 0, 40, True)
+    t.slots = 0
+    assert t.step() == 1
+    drain_with_stalls(t, chain, release=True)
+    assert t.step() == 0 and t.owned == {new}
+    for i in (1, 2):
+        fragment(t, i * 40, 40, True)
+        assert t.step() == 0
+    assert t.r.call(pair.symbols['npu_fe_fallback_enable'], 0) == 1
+    for _ in range(3):
+        t.slots = 0
+        t.step()
+        assert not t.pending and not t.control()[3]
+        t.slots = 8
+        assert t.step() == 1 and len(t.pending) == 1
+        t.consume()
+    for _ in range(3): t.step()
+    assert t.control()[3] and not t.owned and not t.outputs and not t.accesses
+    return {'pieces_forwarded': [3, 4], 'pieces_released_after_overflow': 5,
+            'interleaved_four_piece_datagrams': len(keys), 'bad_offsets_released': 2,
+            'one_slot_at_a_time': True, 'replacement_and_quiesce': True}
+
+
 def test_pipeline_backpressure(pair):
     """Prove 8-slot pipeline drains BRIDGE_RX_FIFO even while RXMBI lags behind,
     eliminating the WAIT_PACKET deadlock when PSE shared buffer pressure occurs."""
@@ -865,6 +979,7 @@ def main():
     if 'npu_ct_fe_tunnel_rx_profile' in pair.symbols:
         out['tunnel_rx_pipeline'] = test_tunnel_rx(pair)
         out['ipv4_fragment_identity'] = test_ipv4_fragment_identity(pair)
+        out['ipv4_ordered_fragments'] = test_ipv4_ordered_fragments(pair)
     if args.output is not None:
         args.output.write_text(json.dumps(out, indent=2) + "\n")
     print(json.dumps(out, indent=2))

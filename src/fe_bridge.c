@@ -565,7 +565,7 @@ static int fe_tunnel_admit(const struct npu_fe_owner *o)
     if (family == 1u && fe_be16(ip - 2u) == 0x0800u && npu_mmio_read8(ip) == 0x45u) {
         uint32_t frag = fe_be16(ip + 6u);
         return fe_be16(ip + 2u) == n - 14u && n > 34u &&
-               (frag == 0x2000u ? ((n - 34u) & 7u) == 0u : frag && frag < 0x2000u);
+               frag && frag < 0x4000u && (!(frag & 0x2000u) || ((n - 34u) & 7u) == 0u);
     }
     return family == 2u && n >= 62u && fe_be16(ip - 2u) == 0x86ddu &&
            (npu_mmio_read8(ip) >> 4u) == 6u && npu_mmio_read8(ip + 6u) == 44u &&

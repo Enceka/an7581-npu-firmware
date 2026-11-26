@@ -48,8 +48,18 @@ struct reassembly_span {
     uint32_t packet;
     uint16_t length, offset;
 };
+#if NPU_CT_FE_TUNNEL_RX
+#define SUBMISSION_SEGMENTS 4u
+static struct ipv4_chain {
+    struct reassembly_span middle[SUBMISSION_SEGMENTS - 2u];
+    uint32_t count, payload_bytes;
+} ipv4_chains[REASSEMBLY_SLOTS];
+static uint32_t releasing_chain;
+#else
+#define SUBMISSION_SEGMENTS 3u
+#endif
 static struct {
-    struct reassembly_span segments[3];
+    struct reassembly_span segments[SUBMISSION_SEGMENTS];
     uint32_t first_patch;
     uint32_t next;
     uint32_t count;
@@ -154,20 +164,41 @@ int npu_tunnel_submit_segment(const struct npu_tunnel_segment *segment)
                          information, segment->patch);
 }
 
+/* Release middle fragments first so the first-fragment record remains the
+ * ownership marker until the last buffer in that slot has been returned. */
+static int release_pending(uint32_t slot, uint32_t *packet, uint32_t *length)
+{
+#if NPU_CT_FE_TUNNEL_RX
+    struct ipv4_chain *chain = &ipv4_chains[slot];
+    if (chain->count) {
+        struct reassembly_span *span = &chain->middle[chain->count - 1u];
+        *packet = span->packet;
+        *length = span->offset + span->length;
+        if (bridge_release(*length, *packet)) return 0;
+        chain->payload_bytes -= span->length;
+        --chain->count;
+        return 1;
+    }
+#endif
+    *packet = reassembly_pending[slot].packet;
+    *length = reassembly_pending[slot].length;
+    if (bridge_release(*length, *packet)) return 0;
+    reassembly_pending[slot].packet = 0u;
+    reassembly_pending[slot].length = reassembly_pending[slot].offset = 0u;
+    return 1;
+}
+
 static uint16_t release_reassembly(struct npu_channel7_target *tail)
 {
     if (tunnel_submission.count != 0u)
         return 0u;
     for (uint32_t remaining = REASSEMBLY_SLOTS; remaining != 0u; --remaining) {
         uint32_t index = remaining - 1u;
-        if (reassembly_pending[index].packet == 0u)
-            continue;
-        if (bridge_release(reassembly_pending[index].length, reassembly_pending[index].packet))
-            return 0u;
-        if (tail) ++tail->commands;
-        reassembly_pending[index].packet = 0u;
-        reassembly_pending[index].length = 0u;
-        reassembly_pending[index].offset = 0u;
+        while (reassembly_pending[index].packet) {
+            uint32_t packet, length;
+            if (!release_pending(index, &packet, &length)) return 0u;
+            if (tail) ++tail->commands;
+        }
     }
     return 1u;
 }
@@ -179,46 +210,46 @@ static uint16_t network_half(uint16_t value)
 
 static int submission_resume(struct npu_channel7_target *tail)
 {
-    /* One span is a release; two or three spans form a complete packet. */
-    if (tunnel_submission.count == 1u) {
-        struct reassembly_span *span = &tunnel_submission.segments[0];
-        if (bridge_release(span->length, span->packet))
-            return NPU_TUNNEL_RETRY;
-        if (tail) ++tail->commands;
-        *span = (struct reassembly_span){0};
-        tunnel_submission.count = 0u;
-        return 0;
-    }
+    int releasing = tunnel_submission.count == 1u;
+#if NPU_CT_FE_TUNNEL_RX
+    releasing |= releasing_chain;
+    uint32_t slot = ipv4_submitting_slot;
+#else
+    uint32_t slot = tunnel_submission.count == 2u ? 1u : 0u;
+#endif
     while (tunnel_submission.next < tunnel_submission.count) {
         const uint32_t i = tunnel_submission.next;
         const struct reassembly_span *span = &tunnel_submission.segments[i];
-        struct npu_tunnel_segment segment = {
-            .packet = span->packet, .length = span->length, .offset = span->offset,
-            .first = i == 0u, .last = i + 1u == tunnel_submission.count,
-            /* Keep the first IPv6 buffer through the second command. */
-            .operation = i == 0u && tunnel_submission.count == 3u,
-            .patch = {i == 0u ? tunnel_submission.first_patch : 0u}
-        };
-        if (npu_tunnel_submit_segment(&segment) != 0)
-            return NPU_TUNNEL_RETRY;
-        if (tail) {
-            ++tail->commands;
-            if (segment.last) ++tail->packets;
-        }
-        if (i == 0u) {
-            uint32_t family = tunnel_submission.count == 2u ? 1u : 0u;
-#if NPU_CT_FE_TUNNEL_RX
-            if (family) family = ipv4_submitting_slot;
-#endif
-            reassembly_pending[family].packet = 0u;
-            reassembly_pending[family].length = 0u;
-            reassembly_pending[family].offset = 0u;
+        if (releasing) {
+            if (bridge_release(span->length + span->offset, span->packet)) return NPU_TUNNEL_RETRY;
+            if (tail) ++tail->commands;
+        } else {
+            struct npu_tunnel_segment segment = {
+                .packet = span->packet, .length = span->length, .offset = span->offset,
+                .first = i == 0u, .last = i + 1u == tunnel_submission.count,
+                /* Keep the first IPv6 buffer through the second command. */
+                .operation = i == 0u && !slot,
+                .patch = {i == 0u ? tunnel_submission.first_patch : 0u}
+            };
+            if (npu_tunnel_submit_segment(&segment) != 0)
+                return NPU_TUNNEL_RETRY;
+            if (tail) {
+                ++tail->commands;
+                if (segment.last) ++tail->packets;
+            }
+            if (i == 0u) {
+                reassembly_pending[slot].packet = 0u;
+                reassembly_pending[slot].length = reassembly_pending[slot].offset = 0u;
+            }
         }
         tunnel_submission.segments[i] = (struct reassembly_span){0};
         ++tunnel_submission.next;
     }
     tunnel_submission.count = 0u;
     tunnel_submission.next = 0u;
+#if NPU_CT_FE_TUNNEL_RX
+    releasing_chain = ipv4_submitting_slot = 0u;
+#endif
     return 0;
 }
 
@@ -228,6 +259,20 @@ static int queue_release(uint32_t length, uint32_t packet)
     tunnel_submission.count = 1u;
     return 0;
 }
+
+#if NPU_CT_FE_TUNNEL_RX
+/* Transfer every buffer in a displaced or oversized datagram to one retryable
+ * release batch. Each op2 has an independent packet-pool ownership token. */
+static void release_ipv4_chain(uint32_t slot)
+{
+    struct ipv4_chain *chain = &ipv4_chains[slot];
+    queue_release(reassembly_pending[slot].length, reassembly_pending[slot].packet);
+    for (uint32_t i = 0; i < chain->count; ++i)
+        tunnel_submission.segments[tunnel_submission.count++] = chain->middle[i];
+    chain->count = chain->payload_bytes = 0u;
+    releasing_chain = 1u;
+}
+#endif
 
 static int ipv4_key_equal(uint32_t first_header, uint32_t header)
 {
@@ -271,23 +316,58 @@ static int ipv4_following(uint32_t length, uint32_t packet, uint32_t offset, uin
     uint32_t header_bytes = (npu_mmio_read8(first_header) & 15u) * 4u;
     uint32_t total = network_half(npu_mmio_read16(first_header + 2u));
     uint32_t fragment_offset = network_half(npu_mmio_read16(header + 6u));
+    uint32_t next_offset = total - header_bytes;
+#if NPU_CT_FE_TUNNEL_RX
+    struct ipv4_chain *chain = &ipv4_chains[slot];
+    next_offset += chain->payload_bytes;
+#endif
     if (first_length > 0xffffu || header_bytes < 20u || total < header_bytes ||
         first_length < 32u + first_offset + total ||
-        ((fragment_offset << 3u) & 0xffffu) != total - header_bytes)
+        ((fragment_offset & 0x1fffu) << 3u) != next_offset)
         return -1;
     uint32_t payload = length - 52u - offset;
+#if NPU_CT_FE_TUNNEL_RX
+    total += chain->payload_bytes;
+    if (fragment_offset & 0x2000u) {
+        if (!payload || (payload & 7u) || length > 0xffffu || total + payload >= 0xffffu)
+            return -1;
+        if (chain->count == SUBMISSION_SEGMENTS - 2u) {
+            release_ipv4_chain(slot);
+            tunnel_submission.segments[tunnel_submission.count++] =
+                (struct reassembly_span){packet, length, 0u};
+            reassembly_pending[slot].packet = 0u;
+            reassembly_pending[slot].length = reassembly_pending[slot].offset = 0u;
+            return 0;
+        }
+        chain->middle[chain->count++] = (struct reassembly_span){packet, payload, offset + 52u};
+        chain->payload_bytes += payload;
+        return 0;
+    }
+#endif
     if (payload == 0u || total + payload > 0xffffu)
         return -1;
     uint32_t patch = 0u;
     uint16_t ether_type = network_half(npu_mmio_read16(packet + 44u));
     uint32_t merged = first_length - 82u - first_offset + length - offset;
+#if NPU_CT_FE_TUNNEL_RX
+    merged += chain->payload_bytes;
+#endif
     if (ether_type == 0x8864u)
         patch = 0xc0320000u | network_half((uint16_t)merged);
     else if (ether_type == 0x8100u && length >= 50u &&
              network_half(npu_mmio_read16(packet + 48u)) == 0x8864u)
         patch = 0xc0360000u | network_half((uint16_t)merged);
+#if NPU_CT_FE_TUNNEL_RX
+    if (patch && merged > 0xffffu) return -1;
+#endif
     tunnel_submission.segments[0] = (struct reassembly_span){first_packet, first_length, 0};
-    tunnel_submission.segments[1] = (struct reassembly_span){packet, payload, offset + 52u};
+    uint32_t next = 1u;
+#if NPU_CT_FE_TUNNEL_RX
+    for (uint32_t i = 0u; i < chain->count; ++i)
+        tunnel_submission.segments[next++] = chain->middle[i];
+    chain->count = chain->payload_bytes = 0u;
+#endif
+    tunnel_submission.segments[next++] = (struct reassembly_span){packet, payload, offset + 52u};
     tunnel_submission.first_patch = patch;
     npu_mmio_write16(first_header + 2u, network_half((uint16_t)(total + payload)));
 #if NPU_CT_FE_TUNNEL_RX
@@ -300,7 +380,7 @@ static int ipv4_following(uint32_t length, uint32_t packet, uint32_t offset, uin
     npu_mmio_write16(first_header + 10u, network_half((uint16_t)~sum));
 #endif
     tunnel_submission.next = 0u;
-    tunnel_submission.count = 2u;
+    tunnel_submission.count = next;
 #if NPU_CT_FE_TUNNEL_RX
     ipv4_submitting_slot = slot;
 #endif
@@ -364,9 +444,14 @@ static int reassembly_first(uint32_t length, uint32_t packet)
     if ((descriptor & (1u << 27u)) != 0u) {
         npu_mmio_write32(packet, 0x2270u);
         uint16_t fragment = npu_mmio_read16(header + 6u);
-        index = ipv4_slot(header, fragment & 0x20u);
+#if NPU_CT_FE_TUNNEL_RX
+        int first = network_half(fragment) == 0x2000u;
+#else
+        int first = fragment & 0x20u;
+#endif
+        index = ipv4_slot(header, first);
         if (!index) return -1;
-        if ((fragment & 0x20u) == 0u)
+        if (!first)
             return ipv4_following(length, packet, offset, index);
         npu_mmio_write16(header + 6u, fragment & 0xffdfu);
     } else if ((descriptor & (1u << 28u)) != 0u) {
@@ -388,6 +473,12 @@ static int reassembly_first(uint32_t length, uint32_t packet)
     }
     uint32_t old_packet = reassembly_pending[index].packet;
     uint32_t old_length = reassembly_pending[index].length;
+#if NPU_CT_FE_TUNNEL_RX
+    if (index && old_packet) {
+        release_ipv4_chain(index);
+        old_packet = 0u;
+    }
+#endif
     reassembly_pending[index].packet = packet;
     reassembly_pending[index].length = length;
     reassembly_pending[index].offset = offset;
@@ -484,11 +575,7 @@ int npu_tunnel_flush_submit_one(uint32_t *packet, uint32_t *length)
         for (unsigned i = REASSEMBLY_SLOTS; i != 0; --i) {
             unsigned slot = i - 1u;
             if (!reassembly_pending[slot].packet) continue;
-            *packet = reassembly_pending[slot].packet;
-            *length = reassembly_pending[slot].length;
-            if (!bridge_release(*length, *packet)) {
-                reassembly_pending[slot].packet = 0u;
-                reassembly_pending[slot].length = reassembly_pending[slot].offset = 0u;
+            if (release_pending(slot, packet, length)) {
                 ++flush_inflight;
                 issued = 1;
             }
