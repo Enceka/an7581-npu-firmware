@@ -67,14 +67,26 @@ def main():
                 raise SystemExit('Unknown or unguarded CT native pairs profile')
         generic = None
         symbols = elf.get_section_by_name('.symtab')
+        def words(name, count):
+            symbol = symbols.get_symbol_by_name(name)[0]
+            section = elf.get_section(symbol['st_shndx'])
+            offset = symbol['st_value'] - section['sh_addr']
+            raw = section.data()[offset:offset + 4 * count]
+            return [int.from_bytes(raw[n:n + 4], 'little') for n in range(0, len(raw), 4)]
+
+        features = {}
+        for feature in ('fe_pon_generic', 'fe_pon_auth', 'fe_pipeline', 'fe_auth',
+                        'fe_auth_mailbox', 'bank1_gate', 'eth_return', 'eth_return_dma'):
+            name = 'npu_ct_' + feature + '_profile'
+            value = words(name, 1)[0] if symbols.get_symbol_by_name(name) else 0
+            if value not in (0, 1):
+                raise SystemExit('Unknown feature profile: ' + name)
+            features[feature] = bool(value)
+        if features['fe_pon_auth'] and not all(features[name] for name in
+                ('fe_pon_generic', 'fe_auth', 'bank1_gate', 'eth_return')):
+            raise SystemExit('Incomplete PON authorization profile')
         generic_symbol = symbols.get_symbol_by_name('npu_ct_fe_generic_profile')
         if generic_symbol:
-            def words(name, count):
-                symbol = symbols.get_symbol_by_name(name)[0]
-                section = elf.get_section(symbol['st_shndx'])
-                offset = symbol['st_value'] - section['sh_addr']
-                raw = section.data()[offset:offset + 4 * count]
-                return [int.from_bytes(raw[n:n + 4], 'little') for n in range(0, len(raw), 4)]
             if words('npu_ct_fe_generic_profile', 1) != [1]:
                 raise SystemExit('Unknown generic FE profile')
             config = words('npu_fe_fallback_config', 5)
@@ -115,6 +127,9 @@ def main():
         'ct_tdma_bank_profile': bank_profile,
         'ct_native_pairs': bool(native_pairs),
         'ct_fe_native': fe_native,
+        'features': features,
+        'local_sram': {'bss_end': hex(bss['sh_addr'] + bss['sh_size']),
+                       'remaining_bytes': 0x3E9037C8 - bss['sh_addr'] - bss['sh_size']},
         'code': {**describe(code), 'npu_address': '0x84000000'},
         'data': {**describe(data), 'npu_address': '0x3e900000', 'host_address': '0x1e900000'},
     }
