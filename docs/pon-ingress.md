@@ -9,7 +9,24 @@ advertises `GATE_CAP_PON2=8` in addition to the existing capabilities. Bit1
 remains reserved for the WLAN adapter. Each packet checks the gate bit for
 its original receive SPORT before acquiring an authorization lease. PON
 packets bypass LAN native-pair routing and use the full service ID decoded
-from receive word4 bits29:14.
+from receive word1 bits15:0.
+
+Internal-loopback captures on 2026-11-27 verified services 0, 1, 0x8000,
+0xffff and 0x2134. IPv4 word1 was `0x00e00000 | service`; IPv6 word1 was
+`0x00e40000 | service`. Word4 stayed `0x05dc7fff` across these services.
+The old word4 decoder returned 0x1771 for every captured packet and the
+Linux service binding correctly dropped those returns. AUTH and ER now
+decode word1 consistently with the host descriptor validator. QDMA's
+separate message0 service field remains at bits29:14.
+
+The corrected payload (`9e1c4492bfbfc11c310ac0070d084631276011504abf871ea6b3efe57de610a1`)
+passed the HG5585F internal-loopback matrix on 2026-11-27: 18 alternating
+IPv4/IPv6 frames each for service 0 and 0x8000 traversed NPU and Ethernet
+Return, wrapping all eight ring slots. All 36 were delivered with zero
+drops or faults. After each session closed, two frames used the CPU path;
+both owners and loopback registers were restored. AUTH was armed with no
+entries for this return-path check. Nonempty AUTH and PPE lookup/output
+are the next hardware validation steps.
 
 Ethernet Return maintains independent LAN1 and PON rings in this profile and
 advertises `ER_CAP_SOURCES=8` alongside its existing capabilities. Each ring

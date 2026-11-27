@@ -154,13 +154,13 @@ class PipelineHarness(Wired):
         return status, rep
 
     def inject_pon(self, payload, gem):
-        """Inject a GDM2 (sport=2) PON packet with 16-bit GEM in word4 bits[29:14]."""
+        """Inject a GDM2 (sport=2) PON packet with 16-bit GEM in word1 bits[15:0]."""
         desc = [
             len(payload) & 0xFFFF,
-            0x00D80000,
+            0x00E00000 | (gem & 0xFFFF),
             7,
             0,
-            ((gem & 0xFFFF) << 14) | 0x3800,
+            0x05DC7FFF,
             0x60800000,
             0xFFFFFF00 | 2,  # sport = 2 (GDM2 PON)
             0x000781FF,
@@ -1013,7 +1013,7 @@ def test_pon_16bit_gem_isolation_and_er(pair):
         assert int.from_bytes(t.r.cpu.mem_read(inflight, 4), 'little') == 1
         tx_desc = struct.unpack("<8I", bytes(t.r.cpu.mem_read(slot_addr, 32)))
         assert (tx_desc[5] >> 28) == 8, f"GEM={gem} should reinject to PSE8, got {tx_desc[5]:#x}"
-        assert ((tx_desc[4] >> 14) & 0xFFFF) == gem, "GEM bits in tx_desc[4] must be preserved"
+        assert (tx_desc[1] & 0xFFFF) == gem, "GEM bits in tx_desc[1] must be preserved"
         t.emit()
         assert t.step() == 0
         assert bytes(t.r.cpu.mem_read(inflight, 4)) == bytes(4)

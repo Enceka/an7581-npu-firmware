@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include "npu_eth_return.h"
 #include "npu_platform.h"
+#include "pon_service_prefix_fixture.h"
 
 #define HOST_PHYSICAL 0x00100000u
 #define HOST_BYTES 0x00040000u
@@ -199,10 +200,10 @@ static struct npu_fe_owner packet(uint32_t sport, uint32_t service, uint32_t byt
     };
     assert(bytes >= 14 && bytes <= 1518);
     owner.rx_descriptor[0] = 0x12340000u | bytes;
-    owner.rx_descriptor[1] = 0x13579bdfu;
+    owner.rx_descriptor[1] = 0x00e00000u | service;
     owner.rx_descriptor[2] = 7;
     owner.rx_descriptor[3] = 0x2468ace0u;
-    owner.rx_descriptor[4] = (service << 14u) | 0xc0003fffu;
+    owner.rx_descriptor[4] = 0x05dc7fffu;
     owner.rx_descriptor[5] = 0x61234567u;
     owner.rx_descriptor[6] = 0xabcde000u | sport;
     owner.rx_descriptor[7] = 0x76543210u;
@@ -232,7 +233,7 @@ static void check_publication(const struct er_config *config,
     assert(!memcmp(descriptor + ER_D_PREFIX, owner->rx_descriptor,
                    sizeof(owner->rx_descriptor)));
     assert(descriptor[ER_D_SERVICE] == (config->sport == ER_PON ?
-           ER_SERVICE_VALID | ((owner->rx_descriptor[4] >> 14u) & 0xffffu) : 0u));
+           ER_SERVICE_VALID | (owner->rx_descriptor[1] & 0xffffu) : 0u));
     assert(!memcmp(memory_at(window_address(er_payload_dma(config, sequence)),
                               owner->frame_bytes), source_memory + 32u, owner->frame_bytes));
     assert(npu_er_status(1, config->sport) == sequence);
@@ -362,6 +363,7 @@ static void immutable_request(unsigned unused)
     struct npu_fe_owner owner = packet(ER_PON, 0xffff, 65), captured = owner;
     assert(npu_er_route(&owner) == 0);
     owner.rx_descriptor[6] = ER_LAN1;
+    owner.rx_descriptor[1] = 0;
     owner.rx_descriptor[4] = 0;
     service_request();
     check_publication(&pon, &captured, 1);
@@ -573,10 +575,10 @@ static void descriptor_validation(unsigned unused)
     read_descriptor(&pon, 1, original);
     const unsigned words[] = { ER_D_CONTROL, ER_D_EPOCH, ER_D_SEQUENCE, ER_D_SPORT,
         ER_D_GENERATION, ER_D_SERVICE, ER_D_BUFFER, ER_D_RESERVED,
-        ER_D_PREFIX, ER_D_PREFIX + 2, ER_D_PREFIX + 4,
+        ER_D_PREFIX, ER_D_PREFIX + 2, ER_D_PREFIX + 1,
         ER_D_PREFIX + 5, ER_D_PREFIX + 6 };
     const uint32_t masks[] = { ER_DONE, 1, 1, 1, 1, 0x100, 64, 1,
-                              1, 1, 1u << 14, 1u << 28, 1 };
+                              1, 1, 1u << 15, 1u << 28, 1 };
     for (unsigned index = 0; index < ARRAY_COUNT(words); ++index) {
         memcpy(changed, original, sizeof(changed));
         changed[words[index]] ^= masks[index];
@@ -589,6 +591,35 @@ static void descriptor_validation(unsigned unused)
     assert(!er_descriptor_valid(&pon, changed, 1));
     assert(er_descriptor_valid(&pon, original, 1));
     consume(&pon, 1);
+    check_snapshot(0, 0, ER_IDLE);
+}
+
+static void board_service_prefixes(unsigned unused)
+{
+    (void)unused;
+    struct er_config pon = configuration(ER_PON);
+    const uint32_t metadata[] = { 0x05dc7fffu, 0x05dc0000u, 0x05dc1234u,
+                                 0x00407fffu, 0x05ee7fffu, 0, 0xffffffffu };
+    uint32_t sequence = 0;
+    bind_ring(&pon);
+    for (unsigned index = 0; index < ARRAY_COUNT(pon_service_captures); ++index) {
+        const struct pon_service_capture *capture = &pon_service_captures[index];
+        for (unsigned variant = 0; variant < ARRAY_COUNT(metadata); ++variant) {
+            struct npu_fe_owner owner = packet(ER_PON, capture->service, 128);
+            uint32_t descriptor[16];
+            memcpy(owner.rx_descriptor, capture->prefix, sizeof(capture->prefix));
+            owner.rx_descriptor[4] = metadata[variant];
+            if (variant)
+                owner.rx_descriptor[1] ^= 0xffff0000u;
+            assert(npu_er_route(&owner) == 0);
+            service_request();
+            check_publication(&pon, &owner, ++sequence);
+            read_descriptor(&pon, sequence, descriptor);
+            assert(descriptor[ER_D_SERVICE] == (ER_SERVICE_VALID | capture->service));
+            release_request(&owner);
+            consume(&pon, sequence);
+        }
+    }
     check_snapshot(0, 0, ER_IDLE);
 }
 
@@ -694,12 +725,13 @@ int main(void)
     run_case("wrong or unbound source and malformed prefix", wrong_source, 0);
     run_case("initial control and every descriptor checked at BIND", bind_image, 0);
     run_case("PON service, descriptor identity and host validation", descriptor_validation, 0);
+    run_case("nine captured PON prefixes and independent MTU/entry metadata", board_service_prefixes, 0);
     const char *faults[] = { "consumer ahead", "consumer regression", "producer corruption",
         "epoch corruption", "generation corruption", "unreclaimed descriptor",
         "cross-ring buffer corruption", "host disabled", "invalid host enabled",
         "stopped source", "competing source before operation2" };
     for (unsigned index = 0; index < ARRAY_COUNT(faults); ++index)
         run_case(faults[index], host_fault_case, index);
-    puts("PASS: 19 isolated real-source Ethernet Return scenarios");
+    puts("PASS: 20 isolated real-source Ethernet Return scenarios");
     return 0;
 }

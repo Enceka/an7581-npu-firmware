@@ -203,7 +203,7 @@ int npu_auth_fe_pon_gem(const uint32_t desc[8], uint32_t *gem_out)
     if (!desc || !gem_out || desc[2] != 7u ||
         (desc[5] >> 28u) != 6u || (desc[6] & 31u) != 2u)
         return NPU_AUTH_CPU;
-    *gem_out = (desc[4] >> 14u) & 0xffffu;
+    *gem_out = desc[1] & 0xffffu;
     return NPU_AUTH_PPE1;
 }
 

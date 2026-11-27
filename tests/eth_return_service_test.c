@@ -9,11 +9,13 @@ int main(void)
     er_u32 *raw = d + ER_D_PREFIX;
     c.bytes = er_bytes(c.count);
     d[ER_D_BUFFER] = er_payload_dma(&c, 1);
-    raw[0] = 128; raw[2] = 7; raw[5] = 6u << 28; raw[6] = ER_PON;
+    raw[0] = 128; raw[2] = 7; raw[4] = 0x05dc7fffu;
+    raw[5] = 6u << 28; raw[6] = ER_PON;
 
     /* Each service retains both bytes, including zero and 0xffff. */
     for (er_u32 id = 0; id <= 0xffffu; ++id) {
-        raw[4] = (id << 14) | 0xc0003fffu;
+        raw[1] = 0x00e00000u | id;
+        assert(er_pon_service(raw[1]) == (ER_SERVICE_VALID | id));
         d[ER_D_SERVICE] = ER_SERVICE_VALID | id;
         assert(er_descriptor_valid(&c, d, 1));
         d[ER_D_SERVICE] ^= 0x0100u;

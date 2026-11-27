@@ -58,8 +58,8 @@ int npu_auth_fe_take(struct npu_auth_state *s, const uint32_t desc[8],
                      uint32_t generation, const uint8_t *frame, uint32_t bytes,
                      struct npu_auth_ticket *ticket);
 #if NPU_CT_FE_PON_AUTH
-/* Verified 16-bit GEM/LLID decoder (pon-fe-service-producer-v6):
- * QDMA WAN RX/TX msg0 bits [29:14] carry full 16-bit GEM/LLID;
+/* Verified FE 16-bit GEM/LLID decoder (2026-11-27 internal loopback):
+ * NPU receive word1 bits [15:0] carry the full service identifier;
  * GDM2 PON physical source port is sport=2. */
 int npu_auth_fe_pon_gem(const uint32_t desc[8], uint32_t *gem_out);
 int npu_auth_fe_domain_ex(const uint32_t desc[8], uint32_t generation,

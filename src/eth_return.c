@@ -229,7 +229,7 @@ void npu_er_service(void)
 #if NPU_CT_FE_PON_AUTH
     uint32_t service = 0u;
     if (ring->config.sport == ER_PON)
-        service = er_pon_service(er_request.raw[4]);
+        service = er_pon_service(er_request.raw[1]);
     npu_mmio_write32(slot + 20u, service);
 #else
     npu_mmio_write32(slot + 20u, 0u);

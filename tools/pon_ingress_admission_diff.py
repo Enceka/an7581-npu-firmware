@@ -91,7 +91,7 @@ def encapsulate(payload, tags=(), ppp=False):
 
 
 def descriptor(length, gem=GEM, sport=2):
-    return (length, 0x00d80000, 7, 0, (gem << 14) | 0x3800,
+    return (length, 0x00e00000 | gem, 7, 0, 0x05dc7fff,
             0x60800000, 0xffffff00 | sport, 0x000781ff)
 
 
@@ -365,10 +365,14 @@ def domain_cases():
         for candidate in sorted(candidates):
             yield Case(f'gem.take.rule{gem:04x}.received{candidate:04x}', base, auth_rule,
                        1 if gem == candidate else 0, gem=candidate)
-        for noise in (0, 0x3fff, 0x40000000, 0x80000000, 0xc0003fff):
+        for noise in (0, 0x00e00000, 0x00e40000, 0x80000000, 0xffff0000):
             desc = list(descriptor(len(base), gem))
-            desc[4] = gem << 14 | noise
+            desc[1] = gem | noise
             yield Case(f'gem.unrelated_bits.{gem:04x}.{noise:08x}', base, auth_rule, 1, desc=tuple(desc))
+        for metadata in (0, 0x05dc7fff, 0x00407fff, 0x05dc1234, 0xffffffff):
+            desc = list(descriptor(len(base), gem))
+            desc[4] = metadata
+            yield Case(f'gem.unrelated_word4.{gem:04x}.{metadata:08x}', base, auth_rule, 1, desc=tuple(desc))
     for generation in (1, 0xffff, 0x10000, GENERATION, 0x80000000, 0xffffffff):
         auth_rule = rule(generation=generation)
         for candidate in sorted({0, 1, generation, generation ^ 1, generation ^ 0x10000, generation ^ 0x80000000}):
