@@ -99,7 +99,7 @@ FW ?= npu_rv32.bin
 DATA ?= npu_data.bin
 OBJECTS := build/payload.o build/instructions.o build/platform.o build/uart.o build/mailbox.o build/wifi_host_rx.o build/tunnel.o build/fe_bridge.o build/ingress_auth.o build/eth_return.o
 
-.PHONY: all bootstrap inspect check evidence encoding-experiment host-test ct-guard-test ct-short-pad-test stock-diff boot-smoke ram-payload fe-fault-latch-test clean
+.PHONY: all bootstrap inspect check evidence encoding-experiment host-test ct-guard-test ct-short-pad-test stock-diff boot-smoke ram-payload fe-fault-latch-test eth-return-sources-test clean
 all: build/libnpu-payload.a build/lab.elf build/lab.dis build/lab.attributes
 
 bootstrap:
@@ -223,6 +223,10 @@ host-test: | build
 	build/stock_protocol_test
 	$(HOST_CC) -Iinclude -std=c11 -O2 -Wall -Wextra -Werror tests/eth_return_service_test.c -o build/eth_return_service_test
 	build/eth_return_service_test
+
+eth-return-sources-test: | build
+	$(HOST_CC) -DNPU_HOST_TEST -DNPU_CT_ETH_RETURN=1 -DNPU_CT_FE_AUTH=1 -DNPU_CT_FE_PON_AUTH=1 -DNPU_CT_BANK1_GATE=1 -Iinclude -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror tests/eth_return_sources_test.c src/eth_return.c -o build/eth_return_sources_test
+	build/eth_return_sources_test
 
 ct-guard-test: | build
 	$(HOST_CC) -DNPU_HOST_TEST -DNPU_CT_BRIDGE_GUARD=$(CT_BRIDGE_GUARD) -Iinclude -std=c11 -O2 -Wall -Wextra -Werror tests/ct_guard_test.c -o build/ct_guard_test

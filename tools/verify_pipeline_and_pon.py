@@ -932,9 +932,11 @@ def test_gate_return_port(pair):
             allowed = other not in ports
             requested = GATE_PON2 if bound == 2 else GATE_FE24
             wrong = GATE_FE24 if bound == 2 else GATE_PON2
-            for invalid in (0, 2, GATE_FE24 | GATE_PON2, 8, 0xffffffff):
+            for invalid in (0, 2, 8, 0xffffffff):
                 status, reply = t.send_gate(3, 1, 1, open_mask=invalid)
                 assert status == -22 and reply[13] == 0, (invalid, status)
+            status, reply = t.send_gate(3, 1, 1, open_mask=GATE_FE24 | GATE_PON2)
+            assert status == -116 and reply[13] == 0, (bound, ports, status)
             status, reply = t.send_gate(3, 1, 1, open_mask=wrong)
             assert status == -116 and reply[13] == 0, (bound, ports, status)
             for _ in range(2):
@@ -1057,13 +1059,165 @@ def test_pon_16bit_gem_isolation_and_er(pair):
     }
 
 
+def test_dual_source_return(pair):
+    harness = PipelineHarness(pair)
+    assert harness.command(5, epoch=1, generation=1) == (-11, 63)
+    for _ in range(4):
+        harness.step()
+    assert harness.command(5, epoch=1, generation=1) == (0, 63)
+    rings = {2: 0x40200000, 24: 0x40210000}
+    epochs = {2: 3, 24: 7}
+    harness.r.cpu.mem_map(rings[24], 0x10000)
+    for source, address in rings.items():
+        harness.er_dma = address
+        harness.er_init_ring(epochs[source], 1, source)
+        reply = harness.send_er(1, epochs[source], 1, source)
+        assert reply[0] == 0 and reply[1] == 15
+    for operation in (1, 2):
+        assert harness.send_gate(operation, 1, 1)[0] == 0
+    assert harness.send_auth(1, 1, 1)[0] == 0
+    payloads = {}
+    for index, source in enumerate(rings):
+        source_ip = bytes([10, 20, 0, index + 1])
+        destination_ip = bytes([192, 0, 2, index + 1])
+        rule = build_auth_rule(1, index + 1, index, 4 if source == 2 else 1,
+                               source, 0x2134 if source == 2 else 0, 1,
+                               SMAC, DMAC, source_ip, destination_ip, 40000 + index, 443)
+        assert harness.send_auth(2, 1, 1, rule)[0] == 0
+        payloads[source] = build_ipv4_tcp_frame(SMAC, DMAC, source_ip,
+                                               destination_ip, 40000 + index, 443)
+    assert harness.send_auth(3, 1, 1)[0] == 0
+    assert harness.command(6, epoch=1, generation=1) == (-11, 63)
+    harness.step()
+    assert harness.command(6, epoch=1, generation=1) == (0, 63)
+    for mask in (GATE_FE24, GATE_PON2):
+        assert harness.send_gate(3, 1, 1, mask)[0] == -116
+    assert harness.send_gate(3, 1, 1, GATE_FE24 | GATE_PON2)[0] == 0
+
+    native_calls = []
+    route_address = pair.symbols['npu_native_fe_route']
+    hook = harness.r.cpu.hook_add(UC_HOOK_CODE,
+        lambda cpu, address, size, data: native_calls.append(address),
+        begin=route_address, end=route_address)
+    for source, payload in payloads.items():
+        before_native = len(native_calls)
+        if source == 2:
+            descriptor = harness.inject_pon(payload, 0x2134)
+        else:
+            descriptor, _ = harness.inject(payload)
+        assert harness.step() == 1
+        assert len(native_calls) - before_native == int(source == 24)
+        words = struct.unpack('<8I', bytes(harness.r.cpu.mem_read(descriptor, 32)))
+        assert words[5] >> 28 == 8 and words[6] & 31 == source
+        harness.consume()
+        harness.emit()
+        assert harness.step() == 0
+    harness.r.cpu.hook_del(hook)
+
+    for source, other in ((2, 24), (24, 2)):
+        payload = payloads[other]
+        if source == 2:
+            harness.inject_pon(payload, 0xa134)
+        else:
+            harness.inject(payload)
+        assert harness.step() == 1
+        harness.run_hart3_er_service()
+        assert harness.step() == 1
+        harness.consume()
+        assert harness.step() == 0
+        control = struct.unpack('<16I', bytes(harness.r.cpu.mem_read(rings[source], 64)))
+        returned = struct.unpack('<16I', bytes(harness.r.cpu.mem_read(rings[source] + 64, 64)))
+        assert control[4] == 1 and returned[:5] == (ER_DONE | len(payload), epochs[source], 1, source, 1)
+        assert returned[5] == (ER_SERVICE_VALID | 0xa134 if source == 2 else 0)
+        assert bytes(harness.r.cpu.mem_read(returned[6], len(payload))) == payload
+    assert harness.send_gate(0)[1][25] == 2
+    assert harness.send_gate(1, 2, 2)[0] == 0
+    assert harness.send_auth(4, 1, 1)[0] == 0
+    assert harness.command(5, epoch=2, generation=2) == (-11, 63)
+    for _ in range(4):
+        harness.step()
+    assert harness.command(5, epoch=2, generation=2) == (0, 63)
+    assert harness.send_gate(2, 2, 2)[0] == -11
+    for index, source in enumerate(rings):
+        harness.r.cpu.mem_write(rings[source] + 64, bytes(4))
+        harness.r.cpu.mem_write(rings[source] + 20, struct.pack('<I', 1))
+        status, reply = harness.send_gate(2, 2, 2)
+        assert status == (-11 if index == 0 else 0)
+        assert reply[25] == 1 - index
+    assert not harness.accesses and not harness.owned and not harness.pending
+    return {'sources': list(rings), 'independent_epochs': epochs,
+            'cross_source_returned': 2, 'quiet_waited_for_both_consumers': True,
+            'pon_skips_native_route': True}
+
+
+def test_lan_only_return(pair):
+    harness = PipelineHarness(pair)
+    assert harness.command(5, epoch=1, generation=1) == (-11, 63)
+    for _ in range(4):
+        harness.step()
+    assert harness.command(5, epoch=1, generation=1) == (0, 63)
+    harness.er_init_ring(3, 1, 24)
+    assert harness.send_er(1, 3, 1, 24)[:2] == (0, 7)
+    assert harness.send_er(1, 3, 1, 2)[:2] == (-116, 7)
+    for operation in (1, 2):
+        assert harness.send_gate(operation, 1, 1)[0] == 0
+    assert harness.send_auth(1, 1, 1)[0] == 0
+    source_ip, destination_ip = bytes([10, 20, 0, 1]), bytes([192, 0, 2, 1])
+    rule = build_auth_rule(1, 1, 0, 1, 24, 0, 1, SMAC, DMAC,
+                           source_ip, destination_ip, 40000, 443)
+    assert harness.send_auth(2, 1, 1, rule)[0] == 0
+    assert harness.send_auth(3, 1, 1)[0] == 0
+    assert harness.command(6, epoch=1, generation=1) == (-11, 63)
+    harness.step()
+    assert harness.command(6, epoch=1, generation=1) == (0, 63)
+    for mask in (0, 2, GATE_PON2, GATE_FE24 | GATE_PON2, 8):
+        status, reply = harness.send_gate(3, 1, 1, mask)
+        assert status == -22 and reply[9] == 7 and reply[13] == 0
+    status, reply = harness.send_gate(3, 1, 1, GATE_FE24)
+    assert status == 0 and reply[9] == 7 and reply[13] == GATE_FE24
+    payload = build_ipv4_tcp_frame(SMAC, DMAC, source_ip, destination_ip, 40000, 443)
+    descriptor, _ = harness.inject(payload)
+    assert harness.step() == 1
+    words = struct.unpack('<8I', bytes(harness.r.cpu.mem_read(descriptor, 32)))
+    assert words[5] >> 28 == 8 and words[6] & 31 == 24
+    harness.consume()
+    harness.emit()
+    assert harness.step() == 0
+    missed = build_ipv4_tcp_frame(SMAC, DMAC, source_ip, destination_ip, 40000, 444)
+    harness.inject(missed)
+    assert harness.step() == 1
+    harness.run_hart3_er_service()
+    assert harness.step() == 1
+    harness.consume()
+    assert harness.step() == 0
+    returned = struct.unpack('<16I', bytes(harness.r.cpu.mem_read(harness.er_dma + 64, 64)))
+    assert returned[:6] == (ER_DONE | len(missed), 3, 1, 24, 1, 0)
+    assert bytes(harness.r.cpu.mem_read(returned[6], len(missed))) == missed
+    assert harness.send_er(0, 3, 1, 24) == (0, 7, 0, 1, 0)
+    assert harness.send_gate(1, 2, 2)[0] == 0
+    assert harness.send_auth(4, 1, 1)[0] == 0
+    assert harness.command(5, epoch=2, generation=2) == (-11, 63)
+    for _ in range(4):
+        harness.step()
+    assert harness.command(5, epoch=2, generation=2) == (0, 63)
+    assert harness.send_gate(2, 2, 2)[0] == -11
+    harness.r.cpu.mem_write(harness.er_dma + 64, bytes(4))
+    harness.r.cpu.mem_write(harness.er_dma + 20, struct.pack('<I', 1))
+    assert harness.send_gate(2, 2, 2)[0] == 0
+    assert not harness.accesses and not harness.owned and not harness.pending
+    return {'caps': 7, 'lan_admitted': True, 'miss_returned': True,
+            'pon_binding_rejected': True, 'pon_gate_rejected': True}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Verify FE 8-slot pipeline and PON 16-bit GEM auth")
     parser.add_argument("--firmware", type=Path, default=DEFAULT_STOCK_FW)
     parser.add_argument("--data", type=Path, default=DEFAULT_STOCK_DATA)
     parser.add_argument("--elf", type=Path, default=DEFAULT_ELF)
     parser.add_argument("--output", type=Path, default=None)
-    parser.add_argument("--native-only", action="store_true", help="Skip the PON/ER profile tests")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--native-only", action="store_true", help="Skip the PON/ER profile tests")
+    profiles.add_argument("--lan-only", action="store_true", help="Verify the LAN AUTH/GATE/ER profile without PON")
     args = parser.parse_args()
     with args.elf.open("rb") as f:
         pair = FirmwarePair(args.firmware.read_bytes(), args.data.read_bytes(), ELFFile(f))
@@ -1077,9 +1231,12 @@ def main():
         "pipeline_handoff": test_pipeline_handoff(pair),
         "oldest_fault": test_oldest_fault(pair),
     }
-    if not args.native_only:
+    if args.lan_only:
+        out['lan_only_return'] = test_lan_only_return(pair)
+    elif not args.native_only:
         out["pon_16bit_gem_isolation"] = test_pon_16bit_gem_isolation_and_er(pair)
         out["gate_return_port"] = test_gate_return_port(pair)
+        out['dual_source_return'] = test_dual_source_return(pair)
     if 'npu_ct_fe_tunnel_flush_profile' in pair.symbols:
         out['selector2_pipeline'] = test_selector2_pipeline(pair)
     if 'npu_ct_fe_tunnel_rx_profile' in pair.symbols:

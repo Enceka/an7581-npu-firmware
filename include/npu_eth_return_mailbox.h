@@ -22,10 +22,14 @@ static uint32_t er_mailbox(uint32_t function, uint32_t address,
     native_unlock(lock);
 reply:
     npu_mmio_write32(p + 32u, (uint32_t)status);
-    npu_mmio_write32(p + 36u, ER_CAPS);
-    npu_mmio_write32(p + 40u, npu_er_status(0));
-    npu_mmio_write32(p + 44u, npu_er_status(1));
-    npu_mmio_write32(p + 48u, npu_er_status(2));
+    npu_mmio_write32(p + 36u, ER_CAPS
+#if NPU_CT_FE_PON_AUTH
+                    | ER_CAP_SOURCES
+#endif
+                    );
+    npu_mmio_write32(p + 40u, npu_er_status(0, raw[6]));
+    npu_mmio_write32(p + 44u, npu_er_status(1, raw[6]));
+    npu_mmio_write32(p + 48u, npu_er_status(2, raw[6]));
     /* IRQ publishes the low three bits as mailbox status, not reply bytes. */
     return 1u;
 }

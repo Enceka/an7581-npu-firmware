@@ -32,14 +32,22 @@ static int gate_drained(const uint32_t raw[GATE_WORDS])
         raw[GM_DMA_IDLE] && !raw[GM_AUTH_INFLIGHT];
 }
 #if NPU_CT_FE_PON_AUTH
-static int gate_return_port_matches(uint32_t sport, uint32_t requested)
+static int gate_return_sources_match(uint32_t requested, uint32_t generation)
 {
-    if ((sport!=ER_LAN1 || requested!=GATE_FE24) &&
-        (sport!=ER_PON || requested!=GATE_PON2)) return 0;
-    /* Every admitted ingress must have a host return path on a rule miss.
-     * OPEN holds semaphore27 and the armed rule table is immutable. */
-    for (uint32_t i=0;i<fe_auth_state->count;++i)
-        if (fe_auth_state->rules[i].raw[6]!=sport) return 0;
+    const uint32_t ports[2]={ER_LAN1,ER_PON};
+    const uint32_t masks[2]={GATE_FE24,GATE_PON2};
+    for (uint32_t index=0;index<2;++index) {
+        struct npu_er_gate_info info;
+        if (!(requested & masks[index])) continue;
+        npu_er_gate_snapshot_source(ports[index],&info);
+        if (!info.bound || !info.active || info.fault || info.generation!=generation)
+            return 0;
+    }
+    for (uint32_t index=0;index<fe_auth_state->count;++index) {
+        uint32_t sport=fe_auth_state->rules[index].raw[6];
+        uint32_t mask=sport==ER_LAN1?GATE_FE24:sport==ER_PON?GATE_PON2:0;
+        if (!mask || !(requested & mask)) return 0;
+    }
     return 1;
 }
 #endif
@@ -59,8 +67,7 @@ static uint32_t gate_mailbox(uint32_t function,uint32_t address,uint32_t length,
     if (raw[GM_MAGIC]!=GATE_MAGIC || (raw[GM_ABI_OP]&0xffffu)!=GATE_ABI ||
         raw[GM_BYTES]!=GATE_BYTES || op>GATE_OPEN || raw[GM_RESERVED0] || raw[GM_RESERVED1] ||
         raw[GM_STATUS]!=(uint32_t)-115 ||
-        (op==GATE_OPEN?(!requested || (requested & (requested-1u)) ||
-                       (requested & ~allowed)):requested)) valid=0;
+        (op==GATE_OPEN?(!requested || (requested & ~allowed)):requested)) valid=0;
     for (uint32_t i=GM_CAPS;i<GATE_WORDS;++i) if (raw[i]) valid=0;
     if (op==GATE_QUERY?(epoch || generation):(!epoch || !generation)) valid=0;
     for (uint32_t i=GM_STATUS;i<GATE_WORDS;++i) raw[i]=0;
@@ -96,12 +103,11 @@ static uint32_t gate_mailbox(uint32_t function,uint32_t address,uint32_t length,
             native_state->fe_generation[0]!=generation || native_state->fe_generation[1] ||
             !raw[GM_FE_ENABLED] || raw[GM_FE_QUIESCED] ||
             !raw[GM_AUTH_ENABLED] || raw[GM_AUTH_EPOCH]!=epoch ||
-            raw[GM_AUTH_GENERATION]!=generation || raw[GM_ER_FLAGS]!=3 ||
-            er.generation!=generation ||
+            raw[GM_AUTH_GENERATION]!=generation ||
 #if NPU_CT_FE_PON_AUTH
-            !gate_return_port_matches(er.sport,requested)) status=-116;
+            !gate_return_sources_match(requested,generation)) status=-116;
 #else
-            er.sport!=ER_LAN1) status=-116;
+            raw[GM_ER_FLAGS]!=3 || er.generation!=generation || er.sport!=ER_LAN1) status=-116;
 #endif
         else if (bank1_gate.mask==requested) status=0;
         else if (!bank1_gate.quiet || !gate_drained(raw)) status=-11;

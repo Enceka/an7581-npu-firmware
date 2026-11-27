@@ -12,6 +12,7 @@ typedef uint32_t er_u32;
 #define ER_ABI 1u
 #define ER_FUNC 35u
 #define ER_CAPS 7u
+#define ER_CAP_SOURCES 8u
 #define ER_WINDOW 0x40000000u
 #define ER_DONE 0x80000000u
 #define ER_BUFFER 2048u
