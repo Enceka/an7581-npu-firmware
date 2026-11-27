@@ -33,7 +33,15 @@ and returned through QDMA; 24 frames with an address, port, source-MAC or
 family mismatch returned through ER. All 32 arrived without drops or
 faults, and four more CPU frames passed after close. The original 36-frame
 empty-AUTH matrix also passed on this kernel. Bank1 learning remained
-disabled; actual PPE row discovery, binding and LAN egress are next.
+disabled in that session.
+
+The following isolated learning profile enabled IPv4 NAPT and UNB learning
+with the same single AUTH rule. Both services selected hardware row `0x2458`
+for `192.0.2.1:49152 -> 192.0.2.2:49153`, matching QDMA message1 `0x204e2458`.
+The five injected IPv4 tuples produced five UNB entries before AUTH; the
+24 authorization mismatches still returned through ER. Each close cleared
+the whole bank1 table. Bound-entry LAN egress and service-isolation checks
+are next.
 
 Ethernet Return maintains independent LAN1 and PON rings in this profile and
 advertises `ER_CAP_SOURCES=8` alongside its existing capabilities. Each ring
