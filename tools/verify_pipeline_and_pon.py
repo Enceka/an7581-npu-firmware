@@ -30,6 +30,8 @@ AUTH_MBOX_MAGIC = 0x41555431
 AUTH_MBOX_FUNC = 36
 GATE_MAGIC = 0x47415431
 GATE_FUNC = 37
+GATE_FE24 = 1
+GATE_PON2 = 4
 ER_MAGIC = 0x45525231
 ER_FUNC = 35
 ER_WINDOW = 0x40000000
@@ -928,10 +930,19 @@ def test_gate_return_port(pair):
             t.step()
             assert t.command(6, epoch=1, generation=1) == (0, 63)
             allowed = other not in ports
+            requested = GATE_PON2 if bound == 2 else GATE_FE24
+            wrong = GATE_FE24 if bound == 2 else GATE_PON2
+            for invalid in (0, 2, GATE_FE24 | GATE_PON2, 8, 0xffffffff):
+                status, reply = t.send_gate(3, 1, 1, open_mask=invalid)
+                assert status == -22 and reply[13] == 0, (invalid, status)
+            status, reply = t.send_gate(3, 1, 1, open_mask=wrong)
+            assert status == -116 and reply[13] == 0, (bound, ports, status)
             for _ in range(2):
-                status, reply = t.send_gate(3, 1, 1, open_mask=1)
+                status, reply = t.send_gate(3, 1, 1, open_mask=requested)
                 assert status == (0 if allowed else -116), (bound, ports, status)
-                assert reply[12:16] == (int(not allowed), int(allowed), int(not allowed), 0)
+                assert reply[12:16] == (int(not allowed), requested if allowed else 0,
+                                        int(not allowed), 0)
+                assert reply[9] == 15
             checked += 1
     return {"port_configurations": checked}
 
@@ -982,7 +993,7 @@ def test_pon_16bit_gem_isolation_and_er(pair):
     assert t.command(6, epoch=1, generation=1) == (-11, 63)
     t.step()
     assert t.command(6, epoch=1, generation=1) == (0, 63)
-    st, _ = t.send_gate(op=3, epoch=1, generation=1, open_mask=1)  # GATE_OPEN
+    st, _ = t.send_gate(op=3, epoch=1, generation=1, open_mask=GATE_PON2)
     assert st == 0
 
     # 1) Authorized PON frames across all 16-bit GEM boundaries -> must forward to PPE1 (PSE8)

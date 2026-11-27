@@ -93,23 +93,26 @@ int npu_fe_auth_route(const struct npu_fe_owner *owner, const uint32_t tx[8])
         result = fe_auth_packet == owner->packet && fe_auth_bytes == owner->frame_bytes ? 1 : NPU_AUTH_INVALID;
     } else {
 #if NPU_CT_BANK1_GATE
-        if (!(bank1_gate.mask & GATE_FE24) || bank1_gate.fault || native_cpu_fallback ||
+        uint32_t source=owner->rx_descriptor[6] & 31u;
+        uint32_t required_gate=source==24u?GATE_FE24:0;
+#if NPU_CT_FE_PON_AUTH
+        if (source==2u) required_gate=GATE_PON2;
+#endif
+        if (!required_gate || !(bank1_gate.mask & required_gate) ||
+            bank1_gate.fault || native_cpu_fallback ||
             !fe_auth_state || bank1_gate.epoch != fe_auth_state->epoch ||
             bank1_gate.generation != fe_auth_generation) {
             native_unlock(lock);
             return NPU_AUTH_CPU;
         }
 #endif
+#if NPU_CT_FE_PON_AUTH
+        result = npu_auth_fe_take_ex(fe_auth_state, owner->rx_descriptor,
+#else
         result = npu_auth_fe_take(fe_auth_state, owner->rx_descriptor,
+#endif
                     fe_auth_generation, (const uint8_t *)(uintptr_t)(owner->packet + 32),
                     owner->frame_bytes, &fe_auth_ticket);
-#if NPU_CT_FE_PON_AUTH
-        if (result == NPU_AUTH_CPU && (owner->rx_descriptor[6] & 31u) == 2u) {
-            result = npu_auth_fe_take_ex(fe_auth_state, owner->rx_descriptor,
-                        fe_auth_generation, (const uint8_t *)(uintptr_t)(owner->packet + 32),
-                        owner->frame_bytes, &fe_auth_ticket);
-        }
-#endif
         if (result == 1) {
             fe_auth_packet = owner->packet; fe_auth_bytes = owner->frame_bytes;
             ++fe_auth_passed;

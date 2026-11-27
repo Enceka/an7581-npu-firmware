@@ -32,9 +32,10 @@ static int gate_drained(const uint32_t raw[GATE_WORDS])
         raw[GM_DMA_IDLE] && !raw[GM_AUTH_INFLIGHT];
 }
 #if NPU_CT_FE_PON_AUTH
-static int gate_return_port_matches(uint32_t sport)
+static int gate_return_port_matches(uint32_t sport, uint32_t requested)
 {
-    if (sport!=ER_LAN1 && sport!=ER_PON) return 0;
+    if ((sport!=ER_LAN1 || requested!=GATE_FE24) &&
+        (sport!=ER_PON || requested!=GATE_PON2)) return 0;
     /* Every admitted ingress must have a host return path on a rule miss.
      * OPEN holds semaphore27 and the armed rule table is immutable. */
     for (uint32_t i=0;i<fe_auth_state->count;++i)
@@ -51,13 +52,22 @@ static uint32_t gate_mailbox(uint32_t function,uint32_t address,uint32_t length,
     for (uint32_t i=0;i<GATE_WORDS;++i) raw[i]=npu_mmio_read32(p+i*4u);
     uint32_t op=raw[GM_ABI_OP]>>16,epoch=raw[GM_EPOCH],generation=raw[GM_GENERATION];
     uint32_t requested=raw[GM_OPEN_MASK];int valid=1;
+    uint32_t allowed=GATE_FE24;
+#if NPU_CT_FE_PON_AUTH
+    allowed|=GATE_PON2;
+#endif
     if (raw[GM_MAGIC]!=GATE_MAGIC || (raw[GM_ABI_OP]&0xffffu)!=GATE_ABI ||
         raw[GM_BYTES]!=GATE_BYTES || op>GATE_OPEN || raw[GM_RESERVED0] || raw[GM_RESERVED1] ||
-        raw[GM_STATUS]!=(uint32_t)-115 || requested!=(op==GATE_OPEN?GATE_FE24:0)) valid=0;
+        raw[GM_STATUS]!=(uint32_t)-115 ||
+        (op==GATE_OPEN?(!requested || (requested & (requested-1u)) ||
+                       (requested & ~allowed)):requested)) valid=0;
     for (uint32_t i=GM_CAPS;i<GATE_WORDS;++i) if (raw[i]) valid=0;
     if (op==GATE_QUERY?(epoch || generation):(!epoch || !generation)) valid=0;
     for (uint32_t i=GM_STATUS;i<GATE_WORDS;++i) raw[i]=0;
     raw[GM_CLOSED]=1;raw[GM_CAPS]=GATE_CAPS;int status=-22;
+#if NPU_CT_FE_PON_AUTH
+    raw[GM_CAPS]|=GATE_CAP_PON2;
+#endif
     if (!valid) goto reply;
     uint32_t granted;uintptr_t lock=native_lock(&granted);
     if (!granted) { status=-11;goto reply; }
@@ -89,7 +99,7 @@ static uint32_t gate_mailbox(uint32_t function,uint32_t address,uint32_t length,
             raw[GM_AUTH_GENERATION]!=generation || raw[GM_ER_FLAGS]!=3 ||
             er.generation!=generation ||
 #if NPU_CT_FE_PON_AUTH
-            !gate_return_port_matches(er.sport)) status=-116;
+            !gate_return_port_matches(er.sport,requested)) status=-116;
 #else
             er.sport!=ER_LAN1) status=-116;
 #endif

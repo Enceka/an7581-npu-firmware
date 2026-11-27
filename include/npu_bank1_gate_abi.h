@@ -15,6 +15,8 @@ typedef uint32_t gate_u32;
 #define GATE_BYTES 128u
 #define GATE_TRANSPORT_BYTES 136u
 #define GATE_FE24 1u
+#define GATE_PON2 4u
+#define GATE_CAP_PON2 8u
 #define GATE_ER_BOUND 1u
 #define GATE_ER_ACTIVE 2u
 enum { GATE_QUERY, GATE_CLOSE, GATE_QUIET, GATE_OPEN };

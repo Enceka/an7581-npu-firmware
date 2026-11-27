@@ -38,6 +38,14 @@ CT_FE_AUTH_MAILBOX ?= 0
 CT_BANK1_GATE ?= 0
 CT_ETH_RETURN ?= 0
 CT_ETH_RETURN_DMA ?= 0
+ifneq ($(filter $(CT_FE_PON_AUTH),0 1),$(CT_FE_PON_AUTH))
+$(error CT_FE_PON_AUTH must be 0 or 1)
+endif
+ifeq ($(CT_FE_PON_AUTH),1)
+ifneq ($(CT_FE_PON_GENERIC):$(CT_FE_AUTH):$(CT_BANK1_GATE):$(CT_ETH_RETURN),1:1:1:1)
+$(error CT_FE_PON_AUTH=1 requires CT_FE_PON_GENERIC=1 CT_FE_AUTH=1 CT_BANK1_GATE=1 CT_ETH_RETURN=1)
+endif
+endif
 CT_FE_SOURCE_PORT ?= 24
 CT_FE_MAX_FRAME ?= 1518
 ifneq ($(filter $(CT_FE_NATIVE),0 1),$(CT_FE_NATIVE))

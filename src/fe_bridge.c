@@ -876,6 +876,9 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
 #endif
         } else {
 #if NPU_CT_FE_NATIVE
+#if NPU_CT_FE_PON_GENERIC
+            if ((fe_runtime_owner.rx_descriptor[6] & 31u) != 2u)
+#endif
             if (npu_native_fe_route(fe_runtime_owner.packet + 32u,
                                     fe_runtime_owner.frame_bytes, tx) < 0)
                 return NPU_TUNNEL_RETRY;
