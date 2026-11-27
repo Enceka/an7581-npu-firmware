@@ -29,7 +29,11 @@ const struct npu_fe_fallback_config npu_fe_fallback_config = {
 #if NPU_CT_FE_PON_GENERIC
 const uint32_t npu_ct_fe_pon_generic_profile = 1u;
 static const struct npu_fe_fallback_config npu_fe_pon_fallback_config = {
+#if NPU_CT_FE_PON_AUTH
+    2u, 14u, NPU_CT_FE_MAX_FRAME, 4u, 1u
+#else
     2u, 14u, NPU_CT_FE_MAX_FRAME, 8u, 1u
+#endif
 };
 #endif
 #define BRIDGE_RX_STATUS 0x1ec1206cu
@@ -272,7 +276,8 @@ int npu_fe_fallback_policy(const struct npu_fe_owner *owner,
         config->source_port > 31u || config->minimum_frame < 14u ||
         config->maximum_frame < config->minimum_frame ||
         config->maximum_frame > 1518u ||
-        config->output_pse != 8u || config->output_nbq != 1u)
+        (config->output_pse != 4u && config->output_pse != 8u) ||
+        config->output_nbq != 1u)
         return -1;
     if (owner->frame_bytes < config->minimum_frame ||
         owner->frame_bytes > config->maximum_frame ||
@@ -311,13 +316,14 @@ int npu_fe_fallback_policy(const struct npu_fe_owner *owner,
     } else {
         return 0;
     }
-    /* Reinject into the original LAN PPE2 path. Preserve source metadata and
-     * all Ethernet bytes. Stock IPv4 and IPv6 use distinct parser controls;
+    /* Reinject into the configured PPE bank (PSE4/PPE1 or PSE8/PPE2). Preserve
+     * source metadata and all Ethernet bytes. Stock IPv4 and IPv6 use distinct parser controls;
      * the bounded IP header checks accept every IP transport protocol. */
     for (uint32_t word = 0u; word < 8u; ++word)
         tx_descriptor[word] = owner->rx_descriptor[word];
     tx_descriptor[0] = control;
-    tx_descriptor[5] = (tx_descriptor[5] & 0x007fffffu) | 0x80800000u;
+    tx_descriptor[5] = (tx_descriptor[5] & 0x007fffffu) |
+                       (config->output_pse << 28u) | (config->output_nbq << 23u);
     return 1;
 }
 
@@ -901,7 +907,12 @@ int npu_fe_fallback_step(uint32_t ticks_10ms)
 #endif
             /* IPv4 can inherit bits 22:20 from a reused IPv6 UNB row.
              * Clear them on generic reinjection after native routing. */
-            if (tx[0] == 0x2270u && (tx[5] >> 28u) == 8u)
+            if (tx[0] == 0x2270u &&
+                ((tx[5] >> 28u) == 8u
+#if NPU_CT_FE_PON_AUTH
+                 || (fe_runtime_owner.rx_descriptor[6] & 31u) == 2u
+#endif
+                ))
                 tx[5] &= ~0x00700000u;
             result = npu_fe_owner_forward(&fe_runtime_owner, tx);
         }

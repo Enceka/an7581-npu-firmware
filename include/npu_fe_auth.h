@@ -83,7 +83,13 @@ int npu_fe_auth_update(uint32_t op, uint32_t epoch, uint32_t generation,
 #endif
 int npu_fe_auth_route(const struct npu_fe_owner *owner, const uint32_t tx[8])
 {
-    if ((tx[5] >> 28) != 8) return 1;
+    uint32_t source = owner->rx_descriptor[6] & 31u;
+#if NPU_CT_FE_PON_AUTH
+    if (source == 2u) {
+        if ((tx[5] >> 28) != 4u) return NPU_AUTH_CPU;
+    } else
+#endif
+    if ((tx[5] >> 28) != 8u) return 1;
     uint32_t granted;
     uintptr_t lock = native_lock(&granted);
     if (!granted) return NPU_AUTH_BUSY;
@@ -93,7 +99,6 @@ int npu_fe_auth_route(const struct npu_fe_owner *owner, const uint32_t tx[8])
         result = fe_auth_packet == owner->packet && fe_auth_bytes == owner->frame_bytes ? 1 : NPU_AUTH_INVALID;
     } else {
 #if NPU_CT_BANK1_GATE
-        uint32_t source=owner->rx_descriptor[6] & 31u;
         uint32_t required_gate=source==24u?GATE_FE24:0;
 #if NPU_CT_FE_PON_AUTH
         if (source==2u) required_gate=GATE_PON2;

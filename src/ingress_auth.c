@@ -105,7 +105,7 @@ static int rule_valid(const struct npu_auth_rule *r)
 {
     struct npu_auth_domain d = { r->raw[5], r->raw[6], r->raw[7], r->raw[8] };
     const uint32_t *k = r->raw + 9;
-    if (r->raw[0] != NPU_AUTH_ABI || !r->raw[2] || r->raw[3] != 1 || r->raw[4] >= NPU_AUTH_FOE_ROWS ||
+    if (r->raw[0] != NPU_AUTH_ABI || !r->raw[2] || r->raw[3] > 1 || r->raw[4] >= NPU_AUTH_FOE_ROWS ||
         !domain_valid(&d) || (k[0] != 4 && k[0] != 6) ||
         (k[1] != 6 && k[1] != 17) || k[11] > 2 || k[14] > 65535) return 0;
     if (k[0] == 4 && (k[3] || k[4] || k[5] || k[7] || k[8] || k[9])) return 0;

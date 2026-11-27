@@ -35,13 +35,45 @@ faults, and four more CPU frames passed after close. The original 36-frame
 empty-AUTH matrix also passed on this kernel. Bank1 learning remained
 disabled in that session.
 
-The following isolated learning profile enabled IPv4 NAPT and UNB learning
+An earlier isolated learning profile enabled IPv4 NAPT and UNB learning
 with the same single AUTH rule. Both services selected hardware row `0x2458`
 for `192.0.2.1:49152 -> 192.0.2.2:49153`, matching QDMA message1 `0x204e2458`.
 The five injected IPv4 tuples produced five UNB entries before AUTH; the
 24 authorization mismatches still returned through ER. Each close cleared
-the whole bank1 table. Bound-entry LAN egress and service-isolation checks
-are next.
+the whole bank1 table. This led to separating ingress classification from
+authorized lookup into two banks.
+
+The dual-bank profile passed HG5585F internal-loopback acceptance on
+2026-11-28 with firmware
+`3a42a068d058a602ef6f9f3f47d531bf5a04e4fd6f84e76dc28c1306136a5fab`,
+RAM FIT `2f88fe7b548c239073944bb9a517eacd14d96756b88c17fdae584fddcc034fe8`,
+and boot `2e016e1b-601b-4418-9a3b-3c18e2983182`.
+PPE2/bank1 keeps FLOW zero and SEARCH_MISS=2, sending original GDM2 ingress
+through IFC to NPU AUTH. Authorized PON frames reinject to PSE4/PPE1/bank0;
+PON PSE4 forwarding always checks AUTH. LAN native PSE4 routing retains its
+existing path. IPv4 reinjection clears metadata bits22:20 for both PON and
+generic LAN frames. AUTH rule validation accepts bank0 and bank1 IDs.
+
+For service 0 and service 0x8000 separately, bank0 learned exactly one UNB
+row, `0x0458`, for `192.0.2.1:49152 -> 192.0.2.2:49153`; bank1 stayed empty.
+Binding this row rewrote the destination to `192.168.1.120:49153` and the
+LAN1 receiver MAC. Each service then passed nine bound samples: two exact
+matches reached the LAN1 UDP receiver, while four tuple variants, IPv6,
+a random source MAC and an alternate GEM returned through ER with the
+LAN1 receiver silent. The alternate GEM uses the same tuple and fixed MAC;
+its service is selected by TX VLAN metadata while the Ethernet frame stays
+untagged. QDMA CPU receive counters stayed unchanged during bound testing.
+The BND row remained present after all nine samples. Each close cleared
+both banks, two further packets returned through CPU, and release restored
+both saved bank configurations. BND packet/byte fields read zero in this
+diagnostic, so acceptance uses the receiver payload and ER/QDMA evidence.
+
+The same RAM boot also passed the empty-AUTH 36-frame regression and the
+32-frame exact-AUTH regression (eight matches and 24 ER returns), with four
+post-close CPU packets in each run. Evidence is in workspace-relative
+`build/pon-npu-diag-20261127/board-dualbank-bound-v1/report.json`,
+`board-dualbank-empty-reg/report.json` and `board-dualbank-auth-reg/report.json`
+under that same parent directory.
 
 Ethernet Return maintains independent LAN1 and PON rings in this profile and
 advertises `ER_CAP_SOURCES=8` alongside its existing capabilities. Each ring
@@ -70,7 +102,10 @@ and mailbox35 against host MMIO, including address aliases, queue backpressure,
 ownership, generation changes and fault injection. `--lan-only` verifies the
 legacy LAN AUTH/GATE/ER profile with PON disabled.
 
-PON hardware acceptance currently covers CPU classification and tuple
-withdrawal in the kernel987 RAM image. Remaining integration is the Linux
-host transaction for both CPU return queues, NPU ingress validation on the board, isolated
-PPE lookup/egress and host transaction retirement before a full-image flash.
+PON hardware acceptance now includes internal-loopback AUTH, bank0 learning,
+LAN1 hardware rewrite/egress, cross-service isolation and transaction cleanup.
+The isolated diagnostic owns and clears bank0 while active. Production
+integration must share bank0 with WLAN native pairs and ordinary host flows,
+manage per-flow admission/retirement, and complete full-image LAN/WLAN
+regression. Optical registration and live OLT throughput remain a separate
+acceptance stage requiring a PON link.

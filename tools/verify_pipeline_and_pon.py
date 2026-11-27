@@ -998,7 +998,7 @@ def test_pon_16bit_gem_isolation_and_er(pair):
     st, _ = t.send_gate(op=3, epoch=1, generation=1, open_mask=GATE_PON2)
     assert st == 0
 
-    # 1) Authorized PON frames across all 16-bit GEM boundaries -> must forward to PPE1 (PSE8)
+    # 1) Authorized PON frames across all 16-bit GEM boundaries -> must forward to PPE1 (PSE4 / Bank 0)
     admitted_gems = []
     for idx, gem in enumerate(gem_cases):
         sip = sip_base + bytes([idx + 1])
@@ -1012,7 +1012,8 @@ def test_pon_16bit_gem_isolation_and_er(pair):
         t.consume()
         assert int.from_bytes(t.r.cpu.mem_read(inflight, 4), 'little') == 1
         tx_desc = struct.unpack("<8I", bytes(t.r.cpu.mem_read(slot_addr, 32)))
-        assert (tx_desc[5] >> 28) == 8, f"GEM={gem} should reinject to PSE8, got {tx_desc[5]:#x}"
+        assert (tx_desc[5] >> 28) == 4, f"GEM={gem} should reinject to PSE4 (PPE1/Bank 0), got {tx_desc[5]:#x}"
+        assert (tx_desc[5] & 0x00700000) == 0, f"GEM={gem} IPv4 metadata bits 22:20 must be cleared, got {tx_desc[5]:#x}"
         assert (tx_desc[1] & 0xFFFF) == gem, "GEM bits in tx_desc[1] must be preserved"
         t.emit()
         assert t.step() == 0
@@ -1108,7 +1109,8 @@ def test_dual_source_return(pair):
         assert harness.step() == 1
         assert len(native_calls) - before_native == int(source == 24)
         words = struct.unpack('<8I', bytes(harness.r.cpu.mem_read(descriptor, 32)))
-        assert words[5] >> 28 == 8 and words[6] & 31 == source
+        expected_pse = 4 if source == 2 else 8
+        assert words[5] >> 28 == expected_pse and words[6] & 31 == source
         harness.consume()
         harness.emit()
         assert harness.step() == 0
