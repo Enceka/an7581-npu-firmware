@@ -25,8 +25,15 @@ IPv4/IPv6 frames each for service 0 and 0x8000 traversed NPU and Ethernet
 Return, wrapping all eight ring slots. All 36 were delivered with zero
 drops or faults. After each session closed, two frames used the CPU path;
 both owners and loopback registers were restored. AUTH was armed with no
-entries for this return-path check. Nonempty AUTH and PPE lookup/output
-are the next hardware validation steps.
+entries for this return-path check.
+
+A subsequent RAM session armed one exact IPv4/UDP authorization for each
+of services 0 and 0x8000. Eight matching frames traversed NPU reinjection
+and returned through QDMA; 24 frames with an address, port, source-MAC or
+family mismatch returned through ER. All 32 arrived without drops or
+faults, and four more CPU frames passed after close. The original 36-frame
+empty-AUTH matrix also passed on this kernel. Bank1 learning remained
+disabled; actual PPE row discovery, binding and LAN egress are next.
 
 Ethernet Return maintains independent LAN1 and PON rings in this profile and
 advertises `ER_CAP_SOURCES=8` alongside its existing capabilities. Each ring
