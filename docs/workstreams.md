@@ -11,6 +11,14 @@
 
 PON 后续专用 gate、双入口 Ethernet Return、实测业务号解码和 PPE1 回注由 `pon/rebuild` 保留。研究优先级为 Wi-Fi 回归与优化、自定义指令的独立实验、AES；通用隧道成果保留为可选功能。恢复 PON 时在其分支继续，通用修复按功能单独移植。
 
+固件、PonWrt 与驱动 feed 三仓均纳入主线统一推送流程，分支备份同步到各自远端。驱动 feed 已配置 GitHub remote，三仓对应关系如下；本轮文档提交交由主线统一 push。
+
+| 工作仓库 | 远端 |
+| --- | --- |
+| `an7581-npu-firmware` | https://github.com/Enceka/an7581-npu-firmware |
+| `build/ponwrt` | https://github.com/Enceka/ponwrt |
+| `build/pon-drivers` | https://github.com/Enceka/an7581-pon-drivers |
+
 ## 本轮离线验证
 
 源码直接使用主仓，工作分支为 `wifi/custom-instructions`，验证时 HEAD 为 `96dc457`。VM 为 `ponwrt`（aarch64 Ubuntu），原生 host 编译器为 GCC 13.3.0；RISC-V 工具链位于 `/workdir/an7581-rv32-toolchain/root/usr`，版本为 GCC 13.2.0、binutils 2.42。
