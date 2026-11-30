@@ -117,20 +117,24 @@ static inline __attribute__((always_inline)) void
 cbc(const struct npu_aes128_rounds *dir, uint8_t iv[16], uint8_t *data, size_t blocks, unsigned inverse)
 {
 	uint32_t chain[4], state[4], saved[4];
+#pragma GCC unroll 4
 	for (unsigned col = 0; col < 4; ++col)
 		chain[col] = load(iv + 4 * col);
 	while (blocks--) {
+#pragma GCC unroll 4
 		for (unsigned col = 0; col < 4; ++col) {
 			saved[col] = load(data + 4 * col);
 			state[col] = saved[col] ^ (inverse ? 0 : chain[col]);
 		}
 		transform(dir, state, inverse);
+#pragma GCC unroll 4
 		for (unsigned col = 0; col < 4; ++col) {
 			store(data + 4 * col, state[col] ^ (inverse ? chain[col] : 0));
 			chain[col] = inverse ? saved[col] : state[col];
 		}
 		data += 16;
 	}
+#pragma GCC unroll 4
 	for (unsigned col = 0; col < 4; ++col)
 		store(iv + 4 * col, chain[col]);
 }
