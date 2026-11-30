@@ -12,10 +12,15 @@ READELF := $(CROSS)readelf
 ISA_BUILD ?= build/isa
 ISA_FLAGS := -B$(TOOLCHAIN)/bin/ -march=rv32imc_zicsr_zifencei -mabi=ilp32 -mno-relax
 ISA_SAMPLES := $(addprefix $(ISA_BUILD)/,standard_encoding custom_encoding)
-ISA_GOALS := all check inspect encoding-experiment
+ISA_GOALS := all check inspect encoding-experiment aes128-rv32i
 
 .PHONY: $(ISA_GOALS) bootstrap clean
 all: encoding-experiment
+
+aes128-rv32i: $(ISA_BUILD)/npu_aes128.o
+
+$(ISA_BUILD)/npu_aes128.o: src/npu_aes128.c include/npu_aes128.h Makefile | $(ISA_BUILD)
+	$(CC) -B$(TOOLCHAIN)/bin/ -march=rv32i -mabi=ilp32 -O2 -ffreestanding -fno-builtin -mno-relax -msmall-data-limit=0 -Wall -Wextra -Werror -Iinclude -c $< -o $@
 
 encoding-experiment: $(addsuffix .o,$(ISA_SAMPLES)) $(addsuffix .dis,$(ISA_SAMPLES)) $(addsuffix .attributes,$(ISA_SAMPLES))
 
