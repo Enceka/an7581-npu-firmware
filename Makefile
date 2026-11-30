@@ -1,3 +1,6 @@
+.DEFAULT_GOAL := all
+.DELETE_ON_ERROR:
+
 TOOLCHAIN ?= $(CURDIR)/.toolchain/root/usr
 CROSS ?= $(TOOLCHAIN)/bin/riscv64-unknown-elf-
 CC := $(CROSS)gcc
@@ -5,6 +8,42 @@ AR := $(CROSS)ar
 OBJDUMP := $(CROSS)objdump
 OBJCOPY := $(CROSS)objcopy
 READELF := $(CROSS)readelf
+
+ISA_BUILD ?= build/isa
+ISA_FLAGS := -B$(TOOLCHAIN)/bin/ -march=rv32imc_zicsr_zifencei -mabi=ilp32 -mno-relax
+ISA_SAMPLES := $(addprefix $(ISA_BUILD)/,standard_encoding custom_encoding)
+ISA_GOALS := all check inspect encoding-experiment
+
+.PHONY: $(ISA_GOALS) bootstrap clean
+all: encoding-experiment
+
+encoding-experiment: $(addsuffix .o,$(ISA_SAMPLES)) $(addsuffix .dis,$(ISA_SAMPLES)) $(addsuffix .attributes,$(ISA_SAMPLES))
+
+check: encoding-experiment
+	python3 tests/check_isa.py --prefix "$(CROSS)" "$(ISA_BUILD)"
+
+inspect: encoding-experiment
+	cat $(addsuffix .attributes,$(ISA_SAMPLES))
+
+$(ISA_BUILD):
+	mkdir -p $@
+
+$(addsuffix .o,$(ISA_SAMPLES)): $(ISA_BUILD)/%.o: experiments/%.S $(lastword $(MAKEFILE_LIST)) | $(ISA_BUILD)
+	$(CC) $(ISA_FLAGS) -c $< -o $@
+
+$(addsuffix .dis,$(ISA_SAMPLES)): $(ISA_BUILD)/%.dis: $(ISA_BUILD)/%.o
+	$(OBJDUMP) -d -M no-aliases $< > $@
+
+$(addsuffix .attributes,$(ISA_SAMPLES)): $(ISA_BUILD)/%.attributes: $(ISA_BUILD)/%.o
+	LC_ALL=C $(READELF) -h -A $< > $@
+
+bootstrap:
+	sh tools/bootstrap.sh
+
+clean:
+	rm -rf build
+
+ifneq ($(filter-out $(ISA_GOALS) bootstrap clean $(ISA_BUILD) $(ISA_BUILD)/%,$(MAKECMDGOALS)),)
 HOST_CC ?= cc
 CT_BRIDGE_GUARD ?= 0
 CT_SHORT_PAD ?= 0
@@ -91,11 +130,8 @@ FW ?= npu_rv32.bin
 DATA ?= npu_data.bin
 OBJECTS := build/payload.o build/instructions.o build/platform.o build/uart.o build/mailbox.o build/wifi_host_rx.o build/tunnel.o build/fe_bridge.o build/ingress_auth.o build/eth_return.o
 
-.PHONY: all bootstrap inspect check evidence encoding-experiment host-test ct-guard-test ct-short-pad-test stock-diff boot-smoke ram-payload fe-fault-latch-test clean
-all: build/libnpu-payload.a build/lab.elf build/lab.dis build/lab.attributes
-
-bootstrap:
-	sh tools/bootstrap.sh
+.PHONY: legacy legacy-inspect legacy-check evidence host-test ct-guard-test ct-short-pad-test stock-diff boot-smoke ram-payload fe-fault-latch-test hart7-boot-test
+legacy: build/libnpu-payload.a build/lab.elf build/lab.dis build/lab.attributes
 
 build:
 	mkdir -p $@
@@ -176,27 +212,22 @@ build/lab.dis: build/lab.elf
 build/lab.attributes: build/lab.elf
 	$(READELF) -h -A -l $< > $@
 
-inspect: all
+legacy-inspect: legacy
 	cat build/lab.attributes
-
-encoding-experiment: | build
-	$(CC) $(FLAGS) -c experiments/custom_encoding.S -o build/custom_encoding.o
-	$(OBJDUMP) -d build/custom_encoding.o > build/custom_encoding.dis
 
 evidence: | build
 	python3 tools/evidence.py --firmware $(FW) --data $(DATA) --output build/firmware-evidence.json
 
-check: all evidence host-test
+legacy-check: legacy evidence host-test
 	python3 tools/check.py --prefix $(CROSS)
 
-stock-diff: all
+stock-diff: legacy
 	python3 tools/stock_mailbox_diff.py --firmware $(FW) --data $(DATA) --elf build/lab.elf --output build/stock-mailbox-diff.json
 
-boot-smoke: all
+boot-smoke: legacy
 	python3 tools/stock_mailbox_diff.py --boot-only --firmware $(FW) --data $(DATA) --elf build/lab.elf --output build/boot-smoke.json
 
-.PHONY: hart7-boot-test
-hart7-boot-test: all
+hart7-boot-test: legacy
 	python3 tools/fe_hart7_boot.py --firmware $(FW) --data $(DATA) --elf build/lab.elf --output build/hart7-boot.json
 
 build/ram-npu_rv32.bin: build/lab.elf
@@ -205,7 +236,7 @@ build/ram-npu_rv32.bin: build/lab.elf
 ram-payload: build/ram-npu_rv32.bin
 	python3 tools/ram_payload.py --build build
 
-fe-fault-latch-test: all
+fe-fault-latch-test: legacy
 	@test "$(CT_FE_NATIVE)" = 1 || { echo 'fe-fault-latch-test requires the ABI3 FE native build profile' >&2; exit 1; }
 	python3 tools/fe_fault_latch_diff.py --firmware $(FW) --data $(DATA) --elf build/lab.elf --output build/fe-fault-latch-diff.json
 	python3 tests/fault_latch_decode_test.py
@@ -224,7 +255,5 @@ ct-short-pad-test: | build
 	$(HOST_CC) -DNPU_HOST_TEST -DNPU_CT_BRIDGE_GUARD=2 -DNPU_CT_SHORT_PAD=1 -Iinclude -std=c11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror tests/short_pad_test.c -o build/short_pad_test
 	build/short_pad_test
 
-clean:
-	rm -rf build
-
 -include build/payload.d build/platform.d build/uart.d build/mailbox.d build/wifi_host_rx.d build/tunnel.d build/fe_bridge.d build/eth_return.d
+endif

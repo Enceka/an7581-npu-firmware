@@ -1,17 +1,19 @@
-# Wi-Fi、自定义指令与 PON 分支
+# 指令实验与历史分支
 
-## 分支边界（2026-11-29）
+当前 `wifi/custom-instructions` 只开发独立 RV32 指令实验；执行 `make check` 验证编码，实机探针按 [PLAN.md](../PLAN.md) 推进。HG5585F 的 Wi-Fi 由 `build/ponwrt` 同名分支中的 `czghzh/ponwrt` 卸载方案提供；旧 host 实现留在该仓 `archive/pre-czghzh-wifi-20261130`。`pon/rebuild` 不动。
+
+## 历史分支基线（2026-11-29）
 
 | 分支 | 固定基线或保留点 | 用途 |
 | --- | --- | --- |
-| `wifi/custom-instructions` | 从 `96dc457b4eecb55891ff2f934658407a8239d0d3` 建立 | 当前开发：Wi-Fi、通用 NPU 与自定义指令研究 |
+| `wifi/custom-instructions` | 从 `96dc457b4eecb55891ff2f934658407a8239d0d3` 建立 | 原自研 Wi-Fi 数据面基线 |
 | `pon/rebuild` | `f121da5f83a870e4fc7f39157db707a7334f7c0d` | 暂停的 PON 重建完整历史和实现 |
 
 `96dc457` 包含已验收无线版本的全部祖先提交，保留 `c865c35` 的空队列免锁优化、`3135948` 的通道 7 完成目标跟踪，以及后续 LAN IPv4/IPv6 多片重组。无线历史验收记录继续保存在 [native pair / FE](native-pair-gate.md)。该基线含早期混合提交引入的 PON 可选代码，无线配置固定 `CT_FE_PON_GENERIC=0 CT_FE_PON_AUTH=0`。
 
-PON 后续专用 gate、双入口 Ethernet Return、实测业务号解码和 PPE1 回注由 `pon/rebuild` 保留。研究优先级为 Wi-Fi 回归与优化、自定义指令的独立实验、AES；通用隧道成果保留为可选功能。恢复 PON 时在其分支继续，通用修复按功能单独移植。
+PON 后续专用 gate、双入口 Ethernet Return、实测业务号解码和 PPE1 回注由 `pon/rebuild` 保留。通用隧道成果保留为 `legacy` 可选功能。恢复 PON 时在其分支继续。
 
-固件、PonWrt 与驱动 feed 三仓均纳入主线统一推送流程，分支备份同步到各自远端。驱动 feed 已配置 GitHub remote，三仓对应关系如下；本轮文档提交交由主线统一 push。
+固件、PonWrt 与驱动 feed 的分支备份同步到各自远端：
 
 | 工作仓库 | 远端 |
 | --- | --- |
@@ -19,7 +21,7 @@ PON 后续专用 gate、双入口 Ethernet Return、实测业务号解码和 PPE
 | `build/ponwrt` | https://github.com/Enceka/ponwrt |
 | `build/pon-drivers` | https://github.com/Enceka/an7581-pon-drivers |
 
-## 本轮离线验证
+## 历史离线验证
 
 源码直接使用主仓，工作分支为 `wifi/custom-instructions`，验证时 HEAD 为 `96dc457`。VM 为 `ponwrt`（aarch64 Ubuntu），原生 host 编译器为 GCC 13.3.0；RISC-V 工具链位于 `/workdir/an7581-rv32-toolchain/root/usr`，版本为 GCC 13.2.0、binutils 2.42。
 
