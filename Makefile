@@ -12,7 +12,7 @@ READELF := $(CROSS)readelf
 ISA_BUILD ?= build/isa
 ISA_FLAGS := -B$(TOOLCHAIN)/bin/ -march=rv32imc_zicsr_zifencei -mabi=ilp32 -mno-relax
 ISA_SAMPLES := $(addprefix $(ISA_BUILD)/,standard_encoding custom_encoding)
-ISA_GOALS := all check inspect encoding-experiment aes128-rv32i aes-cbc-rv32i qdma-shaper-rv32i
+ISA_GOALS := all check inspect encoding-experiment aes128-rv32i aes-cbc-rv32i aes-mc-rv32i aes-mc-host check-aes-mc npu-perf-rv32i qdma-shaper-rv32i
 
 .PHONY: $(ISA_GOALS) bootstrap clean
 all: encoding-experiment
@@ -20,6 +20,7 @@ all: encoding-experiment
 aes128-rv32i: $(ISA_BUILD)/npu_aes128.o $(ISA_BUILD)/npu_aes_request.o
 
 include experiments/aes-cbc/build.mk
+include experiments/aes-mc/build.mk
 
 QDMA_SHAPER_FLAGS := -B$(TOOLCHAIN)/bin/ -march=rv32i_zicsr_zifencei -mabi=ilp32 -mno-relax
 
