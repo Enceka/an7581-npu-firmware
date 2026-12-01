@@ -1,6 +1,6 @@
 AES_MC_BUILD = $(ISA_BUILD)/aes-mc
 AES_MC_PORT = experiments/aes-mc
-AES_MC_OBJECTS = $(addprefix $(AES_MC_BUILD)/,start.o aes.o runtime.o service.o)
+AES_MC_OBJECTS = $(addprefix $(AES_MC_BUILD)/,start.o aes.o runtime.o service.o aes_tt.o tables.o)
 
 aes-mc-rv32i: $(AES_MC_BUILD)/firmware.bin
 
@@ -15,6 +15,15 @@ $(AES_MC_BUILD)/runtime.o: $(AES_CBC_BUILD)/runtime.o | $(AES_MC_BUILD)
 
 $(AES_MC_BUILD)/service.o: src/npu_aes_mc.c include/npu_aes_mc.h $(AES_CBC_VENDOR)/.verified $(AES_CBC_PORT)/npu_mbedtls_config.h $(AES_MC_PORT)/build.mk | $(AES_MC_BUILD)
 	$(CC) $(AES_CBC_FLAGS) -march=rv32i_zicsr -c $< -o $@
+
+$(AES_MC_BUILD)/aes_tt.o: $(AES_MC_PORT)/aes_tt.S $(AES_MC_PORT)/build.mk | $(AES_MC_BUILD)
+	$(CC) $(AES_CBC_FLAGS) -c $< -o $@
+
+$(AES_MC_BUILD)/tables.S: $(AES_MC_PORT)/gen_tables.py | $(AES_MC_BUILD)
+	python3 $< $@
+
+$(AES_MC_BUILD)/tables.o: $(AES_MC_BUILD)/tables.S
+	$(CC) $(AES_CBC_FLAGS) -c $< -o $@
 
 $(AES_MC_BUILD)/start.o: $(AES_MC_PORT)/start.S $(AES_MC_PORT)/build.mk | $(AES_MC_BUILD)
 	$(CC) $(AES_CBC_FLAGS) -march=rv32i_zicsr_zifencei -c $< -o $@

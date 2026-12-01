@@ -26,6 +26,8 @@ enum npu_aes_mc_command {
 	NPU_AES_MC_IDLE, NPU_AES_MC_ENCRYPT, NPU_AES_MC_DECRYPT,
 	NPU_AES_MC_BENCH_ENCRYPT, NPU_AES_MC_BENCH_DECRYPT
 };
+/* engine: which CBC implementation serves the request. */
+enum npu_aes_mc_engine { NPU_AES_MC_MBEDTLS, NPU_AES_MC_TTABLE_ASM };
 enum npu_aes_mc_status {
 	NPU_AES_MC_OK, NPU_AES_MC_BAD_COMMAND, NPU_AES_MC_BAD_LENGTH,
 	NPU_AES_MC_BAD_KEY, NPU_AES_MC_FAILED, NPU_AES_MC_TRAP
@@ -39,17 +41,22 @@ struct npu_aes_mc_slot {
 	uint32_t magic, command, status, hart;
 	uint32_t bytes, key_bits, repeat, cycles;
 	uint32_t key[8], iv[4];
-	uint32_t trap_cause, trap_pc, served, reserved[13];
+	uint32_t trap_cause, trap_pc, served, engine, reserved[12];
 	uint32_t data[NPU_AES_MC_BYTES / 4];
 };
 
 _Static_assert(sizeof(struct npu_aes_mc_header) == 64, "header size");
 _Static_assert(offsetof(struct npu_aes_mc_slot, key) == 0x20, "key offset");
 _Static_assert(offsetof(struct npu_aes_mc_slot, trap_cause) == 0x50, "trap offset");
+_Static_assert(offsetof(struct npu_aes_mc_slot, engine) == 0x5c, "engine offset");
 _Static_assert(offsetof(struct npu_aes_mc_slot, data) == 0x90, "data offset");
 _Static_assert(sizeof(struct npu_aes_mc_slot) == 0x490, "slot size");
 _Static_assert(NPU_AES_MC_SLOT_OFFSET + NPU_AES_MC_HARTS * sizeof(struct npu_aes_mc_slot) <= 0x8000,
 	       "slots exceed SRAM");
+
+/* RV32I T-table CBC in aes_tt.S over an mbedtls round-key schedule. */
+void npu_aes_tt_cbc_encrypt(const uint32_t *rk, uint32_t nr, uint32_t iv[4], uint32_t *data, uint32_t blocks);
+void npu_aes_tt_cbc_decrypt(const uint32_t *rk, uint32_t nr, uint32_t iv[4], uint32_t *data, uint32_t blocks);
 
 void npu_aes_mc_serve(volatile struct npu_aes_mc_header *header, uint32_t hart);
 

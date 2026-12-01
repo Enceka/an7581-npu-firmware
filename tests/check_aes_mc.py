@@ -60,7 +60,7 @@ assert word(0) == HEADER_MAGIC and word(4) == 1, 'tables not published'
 assert all(word(slot(h)) == MAGIC and word(slot(h, 12)) == h for h in range(HARTS)), 'harts not ready'
 
 cases = 0
-for seq in range(3):
+for seq in range(6):
     jobs = {}
     for hart in range(HARTS):
         bits = (128, 192, 256)[(hart + seq) % 3]
@@ -69,12 +69,14 @@ for seq in range(3):
         material = hashlib.shake_256(f'aes-mc {seq} {hart}'.encode()).digest(48 + 1024)
         key, iv, data = material[:32], material[32:48], material[48:]
         struct.pack_into('<III', shared, slot(hart, 16), size, bits, 1)
+        # Alternate mbedtls C (0) and the T-table assembly (1) across harts and rounds.
+        struct.pack_into('<I', shared, slot(hart, 0x5c), (hart + seq) // 3 % 2)
         shared[slot(hart, 0x20):slot(hart, 0x50)] = key + iv
         shared[slot(hart, DATA):slot(hart, DATA + 1024)] = data
         jobs[hart] = (command, size, bits, key, iv, data)
     for hart in range(HARTS):
         struct.pack_into('<I', shared, slot(hart, 4), jobs[hart][0])
-    for _ in range(400):
+    for _ in range(800):
         run()
         if all(word(slot(h, 4)) == 0 for h in range(HARTS)):
             break
@@ -89,4 +91,4 @@ for seq in range(3):
         assert shared[slot(hart, DATA):slot(hart, DATA + 1024)] == output + data[size:], f'hart {hart} data'
         assert shared[slot(hart, 0x20):slot(hart, 0x50)] == bytes(32) + next_iv, f'hart {hart} key/iv'
         cases += 1
-print(f'PASS {cases} concurrent eight-hart AES-CBC requests against OpenSSL')
+print(f'PASS {cases} concurrent eight-hart AES-CBC requests (mbedtls and T-table asm) against OpenSSL')

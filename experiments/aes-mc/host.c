@@ -17,7 +17,7 @@
 #define WORDS (NPU_AES_MC_BYTES / 4)
 
 enum { MAGIC, COMMAND, STATUS, HART, BYTES, KEY_BITS, REPEAT, CYCLES, KEY = 8, IV = 16,
-       TRAP_CAUSE = 20, TRAP_PC = 21, SERVED = 22, DATA = 36 };
+       TRAP_CAUSE = 20, TRAP_PC = 21, SERVED = 22, ENGINE = 23, DATA = 36 };
 
 /* NIST SP 800-38A F.2.1 and F.2.5. */
 static const uint8_t plain[64] = {
@@ -45,6 +45,8 @@ static const uint8_t ciphers[2][64] = {
 static volatile uint32_t *sram;
 static uint32_t pt[2][WORDS], ct[2][WORDS];
 static unsigned copy_width = 4;	/* bytes per host SRAM access: 4, 8 or 16 */
+static uint32_t engine;		/* enum npu_aes_mc_engine */
+static const char *const engine_name[] = { "mbedtls", "ttasm" };
 
 static void copy_to_sram(volatile uint32_t *dst, const uint32_t *src, unsigned words)
 {
@@ -115,6 +117,7 @@ static void load(unsigned hart, unsigned width, const uint32_t *data, uint32_t r
 	s[BYTES] = NPU_AES_MC_BYTES;
 	s[KEY_BITS] = 128u << width;
 	s[REPEAT] = repeat;
+	s[ENGINE] = engine;
 	for (unsigned i = 0; i < 8; i++)
 		s[KEY + i] = key[i];
 	for (unsigned i = 0; i < 4; i++)
@@ -181,7 +184,7 @@ static int kat(unsigned mask)
 			load(h, w, ct[w], 1);
 			slot(h)[COMMAND] = NPU_AES_MC_DECRYPT;
 			dec = wait_idle(1u << h, 1000000000u) && matches(h, pt[w]);
-			printf("MC KAT hart=%u bits=%u enc=%s dec=%s status=%u\n", h, 128u << w,
+			printf("MC KAT engine=%s hart=%u bits=%u enc=%s dec=%s status=%u\n", engine_name[engine], h, 128u << w,
 			       enc ? "ok" : "bad", dec ? "ok" : "bad", slot(h)[STATUS]);
 			failed += !enc + !dec;
 		}
@@ -213,8 +216,8 @@ static int bench(unsigned harts, unsigned width, bool encrypt, unsigned repeat)
 				printf("MC BENCH mismatch hart=%u\n", h);
 				return 1;
 			}
-	printf("MC BENCH dir=%s bits=%u harts=%u bytes_per_hart=%u ns=%llu MiBps=%.2f hart0_cycles_per_byte=%.1f hart0_MHz=%.0f\n",
-	       encrypt ? "enc" : "dec", 128u << width, harts, repeat * NPU_AES_MC_BYTES,
+	printf("MC BENCH engine=%s dir=%s bits=%u harts=%u bytes_per_hart=%u ns=%llu MiBps=%.2f hart0_cycles_per_byte=%.1f hart0_MHz=%.0f\n",
+	       engine_name[engine], encrypt ? "enc" : "dec", 128u << width, harts, repeat * NPU_AES_MC_BYTES,
 	       (unsigned long long)elapsed,
 	       (double)harts * repeat * NPU_AES_MC_BYTES / ((double)elapsed / 1e9) / 1048576.0,
 	       (double)cycles0 / ((double)repeat * NPU_AES_MC_BYTES), (double)cycles0 / ((double)elapsed / 1e3));
@@ -252,7 +255,7 @@ static int e2e(unsigned harts, unsigned requests)
 			return 1;
 		}
 	}
-	printf("MC E2E dir=enc bits=128 harts=%u width=%u requests=%u MiBps=%.2f\n", harts, copy_width, requests,
+	printf("MC E2E engine=%s dir=enc bits=128 harts=%u width=%u requests=%u MiBps=%.2f\n", engine_name[engine], harts, copy_width, requests,
 	       (double)requests * NPU_AES_MC_BYTES / ((double)(now_ns() - start) / 1e9) / 1048576.0);
 	return 0;
 }
@@ -276,16 +279,20 @@ int main(void)
 			       slot(h)[STATUS], slot(h)[TRAP_CAUSE], slot(h)[TRAP_PC]);
 	if (!(mask & 1))
 		return 1;
-	failed = kat(mask);
-	printf("MC KAT failed=%d\n", failed);
-	if (failed)
-		return 1;
-	for (unsigned w = 0; w < 2; w++)
-		for (unsigned dir = 0; dir < 2; dir++)
-			for (unsigned harts = 1; harts <= NPU_AES_MC_HARTS; harts *= 2)
-				if ((mask & ((1u << harts) - 1)) == (1u << harts) - 1 &&
-				    bench(harts, w, !dir, 64))
-					return 1;
+	for (engine = 0; engine < 2; engine++) {
+		failed = kat(mask);
+		printf("MC KAT engine=%s failed=%d\n", engine_name[engine], failed);
+		if (failed)
+			return 1;
+	}
+	for (engine = 0; engine < 2; engine++)
+		for (unsigned w = 0; w < 2; w++)
+			for (unsigned dir = 0; dir < 2; dir++)
+				for (unsigned harts = 1; harts <= NPU_AES_MC_HARTS; harts *= 2)
+					if ((mask & ((1u << harts) - 1)) == (1u << harts) - 1 &&
+					    bench(harts, w, !dir, 64))
+						return 1;
+	engine = NPU_AES_MC_TTABLE_ASM;
 	for (unsigned harts = 1; harts <= NPU_AES_MC_HARTS; harts *= 2)
 		if ((mask & ((1u << harts) - 1)) == (1u << harts) - 1 && e2e(harts, 512))
 			return 1;

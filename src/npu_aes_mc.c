@@ -30,6 +30,7 @@ static enum npu_aes_mc_status run(volatile struct npu_aes_mc_slot *slot, uint32_
 	uint32_t key[8], iv[4], data[NPU_AES_MC_BYTES / 4];
 	uint32_t bytes = slot->bytes, key_bits = slot->key_bits, start;
 	uint32_t repeat = command >= NPU_AES_MC_BENCH_ENCRYPT ? slot->repeat : 1;
+	uint32_t engine = slot->engine;
 	int encrypt = command == NPU_AES_MC_ENCRYPT || command == NPU_AES_MC_BENCH_ENCRYPT;
 	mbedtls_aes_context ctx;
 	int result;
@@ -40,6 +41,8 @@ static enum npu_aes_mc_status run(volatile struct npu_aes_mc_slot *slot, uint32_
 		return NPU_AES_MC_BAD_LENGTH;
 	if (key_bits != 128 && key_bits != 192 && key_bits != 256)
 		return NPU_AES_MC_BAD_KEY;
+	if (engine != NPU_AES_MC_MBEDTLS && engine != NPU_AES_MC_TTABLE_ASM)
+		return NPU_AES_MC_BAD_COMMAND;
 	start = cycles();
 	for (unsigned word = 0; word < 8; ++word) {
 		key[word] = word < key_bits / 32 ? slot->key[word] : 0;
@@ -53,7 +56,14 @@ static enum npu_aes_mc_status run(volatile struct npu_aes_mc_slot *slot, uint32_
 	result = encrypt ? mbedtls_aes_setkey_enc(&ctx, (const uint8_t *)key, key_bits)
 			 : mbedtls_aes_setkey_dec(&ctx, (const uint8_t *)key, key_bits);
 	mbedtls_platform_zeroize(key, sizeof(key));
-	for (uint32_t pass = 0; !result && pass < repeat; ++pass)
+	if (!result && engine == NPU_AES_MC_TTABLE_ASM) {
+		const uint32_t *rk = ctx.MBEDTLS_PRIVATE(buf) + ctx.MBEDTLS_PRIVATE(rk_offset);
+		uint32_t nr = (uint32_t)ctx.MBEDTLS_PRIVATE(nr);
+
+		for (uint32_t pass = 0; pass < repeat; ++pass)
+			(encrypt ? npu_aes_tt_cbc_encrypt : npu_aes_tt_cbc_decrypt)(rk, nr, iv, data, bytes / 16);
+	}
+	for (uint32_t pass = 0; !result && engine == NPU_AES_MC_MBEDTLS && pass < repeat; ++pass)
 		result = mbedtls_aes_crypt_cbc(&ctx, encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT,
 					       bytes, (uint8_t *)iv, (uint8_t *)data, (uint8_t *)data);
 	mbedtls_aes_free(&ctx);
