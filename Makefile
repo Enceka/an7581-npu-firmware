@@ -12,7 +12,7 @@ READELF := $(CROSS)readelf
 ISA_BUILD ?= build/isa
 ISA_FLAGS := -B$(TOOLCHAIN)/bin/ -march=rv32imc_zicsr_zifencei -mabi=ilp32 -mno-relax
 ISA_SAMPLES := $(addprefix $(ISA_BUILD)/,standard_encoding custom_encoding)
-ISA_GOALS := all check inspect encoding-experiment aes128-rv32i aes-cbc-rv32i
+ISA_GOALS := all check inspect encoding-experiment aes128-rv32i aes-cbc-rv32i qdma-shaper-rv32i
 
 .PHONY: $(ISA_GOALS) bootstrap clean
 all: encoding-experiment
@@ -20,6 +20,22 @@ all: encoding-experiment
 aes128-rv32i: $(ISA_BUILD)/npu_aes128.o $(ISA_BUILD)/npu_aes_request.o
 
 include experiments/aes-cbc/build.mk
+
+QDMA_SHAPER_FLAGS := -B$(TOOLCHAIN)/bin/ -march=rv32i_zicsr_zifencei -mabi=ilp32 -mno-relax
+
+qdma-shaper-rv32i: $(ISA_BUILD)/qdma-shaper.bin
+
+$(ISA_BUILD)/npu_qdma_shaper.o: src/npu_qdma_shaper.c include/npu_qdma_shaper.h include/npu_platform.h Makefile | $(ISA_BUILD)
+	$(CC) $(QDMA_SHAPER_FLAGS) -O2 -ffreestanding -fno-builtin -mcmodel=medany -msmall-data-limit=0 -Wall -Wextra -Werror -Iinclude -c $< -o $@
+
+$(ISA_BUILD)/qdma-shaper-start.o: experiments/aes-cbc/start.S Makefile | $(ISA_BUILD)
+	$(CC) $(QDMA_SHAPER_FLAGS) -DNPU_STANDALONE_ENTRY=npu_qdma_serve -c $< -o $@
+
+$(ISA_BUILD)/qdma-shaper.elf: $(ISA_BUILD)/qdma-shaper-start.o $(ISA_BUILD)/npu_qdma_shaper.o experiments/aes-cbc/firmware.ld
+	$(CC) $(QDMA_SHAPER_FLAGS) -nostdlib -Wl,--gc-sections,--build-id=none,-T,$(lastword $^) $(filter %.o,$^) -lgcc -o $@
+
+$(ISA_BUILD)/qdma-shaper.bin: $(ISA_BUILD)/qdma-shaper.elf
+	$(OBJCOPY) -O binary $< $@
 
 $(ISA_BUILD)/npu_aes_request.o: include/npu_aes_request.h
 $(ISA_BUILD)/npu_aes128.o $(ISA_BUILD)/npu_aes_request.o: $(ISA_BUILD)/%.o: src/%.c include/npu_aes128.h Makefile | $(ISA_BUILD)

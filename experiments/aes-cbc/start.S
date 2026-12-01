@@ -1,3 +1,7 @@
+#ifndef NPU_STANDALONE_ENTRY
+#define NPU_STANDALONE_ENTRY npu_aes_cbc_serve
+#endif
+
 .section .text.entry,"ax",@progbits
 .balign 4
 .global _start
@@ -15,7 +19,7 @@ _start:
 	sw zero, 20(s0)
 	li sp, 0x3e908000
 	mv a0, s0
-	call npu_aes_cbc_serve
+	call NPU_STANDALONE_ENTRY
 .Lpark:
 	wfi
 	j .Lpark
