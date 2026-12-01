@@ -11,6 +11,7 @@
 #define PARAM_WRITE (1u << 31)
 #define PARAM_DONE (1u << 30)
 #define METER_SWITCH (1u << 2)
+#define METER_TOKEN_MASK 0xffffffu
 
 enum meter_field { METER_MODE, METER_RATE, METER_BUCKET };
 
@@ -91,35 +92,40 @@ static int matches(const struct npu_qdma_meter *left, const struct npu_qdma_mete
 
 static enum npu_qdma_status change(struct npu_qdma_shaper *shaper,
 				   struct npu_qdma_meter *current, uint32_t command,
-				   uint32_t nominal_rate_kbps)
+				   const struct npu_qdma_profile *profile)
 {
+	const struct npu_qdma_meter *target;
+	struct npu_qdma_meter next[2];
+
 	if (command == NPU_QDMA_INSPECT)
 		return NPU_QDMA_OK;
-	if (command == NPU_QDMA_SET) {
-		if (shaper->owned || current[0].mode || current[1].mode)
-			return NPU_QDMA_NOT_OWNED;
-		for (unsigned bank = 0; bank < 2; ++bank) {
-			shaper->saved[bank] = current[bank];
-			shaper->programmed[bank] = (struct npu_qdma_meter) {
-				METER_SWITCH, nominal_rate_kbps / 5u, 14
-			};
-		}
-		if (!configure(shaper->programmed)) {
-			if (configure(shaper->saved))
-				return NPU_QDMA_HW_ERROR;
-			shaper->failed = 1;
-			return NPU_QDMA_ROLLBACK_FAILED;
-		}
-		shaper->owned = 1;
+	if (shaper->owned ? !matches(current, shaper->programmed)
+			  : (command == NPU_QDMA_RESTORE || current[0].mode || current[1].mode))
+		return NPU_QDMA_NOT_OWNED;
+	if (command == NPU_QDMA_SET && shaper->owned)
+		return NPU_QDMA_NOT_OWNED;
+
+	if (command == NPU_QDMA_RESTORE) {
+		target = shaper->saved;
 	} else {
-		if (!shaper->owned || !matches(current, shaper->programmed))
-			return NPU_QDMA_NOT_OWNED;
-		if (!configure(shaper->saved)) {
-			shaper->failed = 1;
-			return NPU_QDMA_ROLLBACK_FAILED;
-		}
-		shaper->owned = 0;
+		const uint32_t rate[2] = { profile->committed_tokens, profile->peak_tokens };
+		for (unsigned bank = 0; bank < 2; ++bank)
+			next[bank] = (struct npu_qdma_meter) { rate[bank] ? METER_SWITCH : 0,
+							      rate[bank], profile->bucket_shift };
+		target = next;
 	}
+	if (!configure(target)) {
+		if (configure(current))
+			return NPU_QDMA_HW_ERROR;
+		shaper->failed = 1;
+		return NPU_QDMA_ROLLBACK_FAILED;
+	}
+	for (unsigned bank = 0; bank < 2; ++bank) {
+		if (!shaper->owned)
+			shaper->saved[bank] = current[bank];
+		shaper->programmed[bank] = current[bank] = target[bank];
+	}
+	shaper->owned = command != NPU_QDMA_RESTORE;
 	return NPU_QDMA_OK;
 }
 
@@ -127,14 +133,26 @@ void npu_qdma_request_run(struct npu_qdma_shaper *shaper,
 			  volatile struct npu_qdma_request *req, uint32_t command)
 {
 	struct npu_qdma_meter current[2];
+	struct npu_qdma_profile profile = { 0, 0, 0 };
 	uint32_t nominal_rate_kbps = req->nominal_rate_kbps;
 	uint32_t ctrl = npu_mmio_read32(QDMA_EGRESS);
 	enum npu_qdma_status status;
 
+	if (command == NPU_QDMA_SET_PROFILE) {
+		profile = req->profile;
+	} else if (command == NPU_QDMA_SET) {
+		profile = (struct npu_qdma_profile) { nominal_rate_kbps / 5u,
+						      nominal_rate_kbps / 5u, 14 };
+	}
+
 	req->control = ctrl;
-	if (command < NPU_QDMA_INSPECT || command > NPU_QDMA_RESTORE ||
+	if (command < NPU_QDMA_INSPECT || command > NPU_QDMA_SET_PROFILE ||
 	    (command == NPU_QDMA_SET &&
-	     (nominal_rate_kbps < 1000u || nominal_rate_kbps > 1000000u))) {
+	     (nominal_rate_kbps < 1000u || nominal_rate_kbps > 1000000u)) ||
+	    (command == NPU_QDMA_SET_PROFILE &&
+	     (!(profile.committed_tokens | profile.peak_tokens) ||
+	      (profile.committed_tokens | profile.peak_tokens) > METER_TOKEN_MASK ||
+	      profile.bucket_shift < 12u || profile.bucket_shift > 17u))) {
 		status = NPU_QDMA_BAD_REQUEST;
 	} else if ((ctrl & (EGRESS_ENABLE | 0xffffu)) != (EGRESS_ENABLE | 25u)) {
 		status = NPU_QDMA_NOT_READY;
@@ -143,11 +161,7 @@ void npu_qdma_request_run(struct npu_qdma_shaper *shaper,
 	} else if (!snapshot(current)) {
 		status = NPU_QDMA_HW_ERROR;
 	} else {
-		status = change(shaper, current, command, nominal_rate_kbps);
-		if (status == NPU_QDMA_OK && command != NPU_QDMA_INSPECT) {
-			for (unsigned bank = 0; bank < 2; ++bank)
-				current[bank] = (shaper->owned ? shaper->programmed : shaper->saved)[bank];
-		}
+		status = change(shaper, current, command, &profile);
 		for (unsigned bank = 0; bank < 2; ++bank)
 			req->meters[bank] = current[bank];
 		req->tx_cpu = npu_mmio_read32(QDMA_TX_CPU);
